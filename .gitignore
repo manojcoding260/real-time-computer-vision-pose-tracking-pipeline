@@ -48,3 +48,18 @@ __pycache__/
 .idea/
 .vscode/
 *.log
+if (Test-Path .git) { Remove-Item -Recurse -Force .git }
+@'
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.task
+.idea/
+.vscode/
+*.log
+'@ | Out-File -FilePath .gitignore -Encoding utf8
