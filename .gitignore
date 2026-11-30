@@ -1,0 +1,50 @@
+# Byte-compiled / Python cache files
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Virtual environments & local IDE settings
+.venv/
+venv/
+env/
+.vscode/
+.idea/
+
+# Testing & coverage artifacts
+.pytest_cache/
+.coverage
+htmlcov/
+
+# MediaPipe model bundles & large media/data files
+*.task
+*.tflite
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.csv
+*.json
+
+# OS-generated files
+.DS_Store
+Thumbs.db
+
+# Virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Model weights / large binaries (if large or re-downloadable)
+*.task
+
+# IDE / OS
+.idea/
+.vscode/
+*.log
