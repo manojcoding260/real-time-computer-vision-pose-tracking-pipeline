@@ -1,24 +1,41 @@
-"""Video capture and stream error handling for the pose tracking pipeline."""
+"""Video capture, stream health monitoring, and recovery for the pose tracking pipeline."""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
+import logging
 import time
 
 import cv2
 import numpy as np
 
+logger = logging.getLogger(__name__)
+
+_NETWORK_STREAM_PREFIXES: tuple[str, ...] = (
+    "rtsp://",
+    "rtsps://",
+    "http://",
+    "https://",
+    "udp://",
+    "rtmp://",
+)
+
 
 class StreamCaptureError(RuntimeError):
-    """Raised when a camera or video stream cannot be opened or fails repeatedly."""
+    """Raised when a video source cannot be opened or fails repeatedly."""
 
 
 class VideoCaptureStream:
-    """Manages video capture from a webcam index, video file, or network stream."""
+    """Manages video capture across webcams, video files, and network streams.
+
+    Supports low-latency buffer configuration, consecutive failure tracking,
+    optional reconnection for live sources, and context-manager cleanup.
+    """
 
     def __init__(
         self,
         source: int | str = 0,
+        *,
         max_consecutive_failures: int = 15,
         retry_delay_sec: float = 0.03,
         reconnect: bool = False,
@@ -26,11 +43,18 @@ class VideoCaptureStream:
         width: int | None = 640,
         height: int | None = 480,
     ) -> None:
+        if max_consecutive_failures < 1:
+            raise ValueError("max_consecutive_failures must be at least 1.")
+        if retry_delay_sec < 0.0:
+            raise ValueError("retry_delay_sec cannot be negative.")
+        if max_reconnects < 0:
+            raise ValueError("max_reconnects cannot be negative.")
+
         self.source = source
-        self.max_consecutive_failures = max(1, max_consecutive_failures)
-        self.retry_delay_sec = max(0.0, retry_delay_sec)
+        self.max_consecutive_failures = max_consecutive_failures
+        self.retry_delay_sec = retry_delay_sec
         self.reconnect = reconnect
-        self.max_reconnects = max(0, max_reconnects)
+        self.max_reconnects = max_reconnects
         self.width = width
         self.height = height
 
@@ -38,8 +62,13 @@ class VideoCaptureStream:
         self._consecutive_failures = 0
         self._reconnect_count = 0
 
+    @property
+    def is_open(self) -> bool:
+        """Return True if the underlying capture device is currently open."""
+        return self._cap is not None and self._cap.isOpened()
+
     def open(self) -> None:
-        """Open the video source and apply capture resolution hints."""
+        """Open the video source and apply capture properties."""
         self.release()
 
         cap = cv2.VideoCapture(self.source)
@@ -47,7 +76,7 @@ class VideoCaptureStream:
             cap.release()
             raise StreamCaptureError(f"Unable to open video source: {self.source!r}")
 
-        # Minimize internal camera buffer lag for live streams
+        # Keep internal camera buffering minimal to favor fresh frames over stale ones
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         if self.width is not None:
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, float(self.width))
@@ -58,8 +87,8 @@ class VideoCaptureStream:
         self._consecutive_failures = 0
 
     def read(self) -> np.ndarray | None:
-        """Read a single valid frame; returns None if stream ends or retries are exhausted."""
-        if self._cap is None or not self._cap.isOpened():
+        """Read and return a valid BGR frame, or None on end-of-stream or exhaustion."""
+        if not self.is_open:
             self.open()
 
         assert self._cap is not None
@@ -68,7 +97,7 @@ class VideoCaptureStream:
             try:
                 ok, frame = self._cap.read()
             except cv2.error as exc:
-                self._handle_read_failure(f"OpenCV read error: {exc}")
+                self._record_failure(f"OpenCV read error: {exc}")
                 if self._should_stop():
                     return None
                 continue
@@ -77,53 +106,15 @@ class VideoCaptureStream:
                 self._consecutive_failures = 0
                 return frame
 
-            self._handle_read_failure("Empty or unreadable frame received.")
+            self._record_failure("Empty or unreadable frame received.")
             if self._should_stop():
                 return None
 
-    def _handle_read_failure(self, reason: str) -> None:
-        self._consecutive_failures += 1
-        if self._consecutive_failures == 1 or self._consecutive_failures % 5 == 0:
-            print(
-                f"[capture] Warning ({self._consecutive_failures}/"
-                f"{self.max_consecutive_failures}): {reason}"
-            )
-        if self.retry_delay_sec > 0:
-            time.sleep(self.retry_delay_sec)
-
-    def _should_stop(self) -> bool:
-        if self._consecutive_failures < self.max_consecutive_failures:
-            return False
-
-        if isinstance(self.source, str) and not self._is_network_stream(self.source):
-            return True
-
-        if self.reconnect and self._reconnect_count < self.max_reconnects:
-            self._reconnect_count += 1
-            print(
-                f"[capture] Attempting reconnect "
-                f"({self._reconnect_count}/{self.max_reconnects})..."
-            )
-            try:
-                self.open()
-                return False
-            except StreamCaptureError as exc:
-                print(f"[capture] Reconnect failed: {exc}")
-
-        return True
-
-    @staticmethod
-    def _is_network_stream(source: str) -> bool:
-        lowered = source.lower()
-        return lowered.startswith(
-            ("rtsp://", "rtsps://", "http://", "https://", "udp://", "rtmp://")
-        )
-
     def frames(self) -> Iterator[np.ndarray]:
-        """Yield valid frames until stream ends, fails, or is closed."""
+        """Yield valid BGR frames until stream termination, unrecovered error, or close."""
         self.open()
         try:
-            while self._cap is not None and self._cap.isOpened():
+            while self.is_open:
                 frame = self.read()
                 if frame is None:
                     break
@@ -139,9 +130,53 @@ class VideoCaptureStream:
             finally:
                 self._cap = None
 
+    def _record_failure(self, reason: str) -> None:
+        """Increment failure counter, log periodic warnings, and back off briefly."""
+        self._consecutive_failures += 1
+        if self._consecutive_failures == 1 or self._consecutive_failures % 5 == 0:
+            logger.warning(
+                "Capture read issue (%d/%d) for source %r: %s",
+                self._consecutive_failures,
+                self.max_consecutive_failures,
+                self.source,
+                reason,
+            )
+        if self.retry_delay_sec > 0.0:
+            time.sleep(self.retry_delay_sec)
+
+    def _should_stop(self) -> bool:
+        """Determine whether to stop reading or attempt a stream reconnect."""
+        if self._consecutive_failures < self.max_consecutive_failures:
+            return False
+
+        # Local video files naturally stop at end-of-file rather than reconnecting
+        if isinstance(self.source, str) and not self._is_network_stream(self.source):
+            return True
+
+        if self.reconnect and self._reconnect_count < self.max_reconnects:
+            self._reconnect_count += 1
+            logger.info(
+                "Attempting stream reconnect (%d/%d) for source %r...",
+                self._reconnect_count,
+                self.max_reconnects,
+                self.source,
+            )
+            try:
+                self.open()
+                return False
+            except StreamCaptureError as exc:
+                logger.error("Reconnect failed for source %r: %s", self.source, exc)
+
+        return True
+
+    @staticmethod
+    def _is_network_stream(source: str) -> bool:
+        """Return True if `source` uses a recognized network streaming scheme."""
+        return source.lower().startswith(_NETWORK_STREAM_PREFIXES)
+
     def __enter__(self) -> VideoCaptureStream:
         self.open()
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
         self.release()

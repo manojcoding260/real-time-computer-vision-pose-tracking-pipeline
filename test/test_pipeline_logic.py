@@ -13,6 +13,7 @@ from src.pose_detector import (
 from src.preprocess import ROI, crop_roi, resize_frame
 
 
+
 def test_compute_angle_deg_right_and_straight() -> None:
     assert compute_angle_deg(
         np.array([1.0, 0.0]),

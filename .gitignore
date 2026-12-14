@@ -40,7 +40,7 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
-
+pyrefly.toml
 # Model weights / large binaries (if large or re-downloadable)
 *.task
 
@@ -63,3 +63,4 @@ __pycache__/
 .vscode/
 *.log
 '@ | Out-File -FilePath .gitignore -Encoding utf8
+

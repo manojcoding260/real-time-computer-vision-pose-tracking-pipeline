@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import mediapipe as mp
@@ -13,7 +13,6 @@ from mediapipe.tasks.python.vision import (
     RunningMode,
 )
 import numpy as np
-
 
 POSE_LANDMARK_INDEX: dict[str, int] = {
     "nose": 0,
@@ -54,26 +53,38 @@ class PoseDetectionResult:
 
 @dataclass
 class RepCounterState:
-    """Hysteresis + debounce state machine for exercise repetition counting."""
+    """Hysteresis and frame-debounce state machine for exercise repetition counting."""
 
     exercise: str = "squat"
     reps: int = 0
     stage: str = "UP"
     current_angle: float | None = None
-    _down_frames: int = 0
-    _up_frames: int = 0
+    _down_frames: int = field(default=0, repr=False)
+    _up_frames: int = field(default=0, repr=False)
+
+    def reset_hold_counters(self) -> None:
+        """Clear consecutive frame counters when angle data is unavailable or neutral."""
+        self._down_frames = 0
+        self._up_frames = 0
 
     def update(
         self,
         angle_deg: float | None,
+        *,
         down_threshold: float = 95.0,
         up_threshold: float = 160.0,
         min_hold_frames: int = 2,
     ) -> dict[str, object]:
-        """Update rep state; ignores frames where `angle_deg` is None (occluded joints)."""
+        """Advance exercise stage and repetition count from a joint angle in degrees.
+
+        Passing `None` resets hold counters and marks the current frame as inactive
+        so occluded or out-of-frame joints do not trigger false transitions.
+        """
+        if min_hold_frames < 1:
+            raise ValueError("min_hold_frames must be at least 1.")
+
         if angle_deg is None:
-            self._down_frames = 0
-            self._up_frames = 0
+            self.reset_hold_counters()
             self.current_angle = None
             return {
                 "exercise": self.exercise,
@@ -97,8 +108,7 @@ class RepCounterState:
                 self.stage = "UP"
                 self.reps += 1
         else:
-            self._down_frames = 0
-            self._up_frames = 0
+            self.reset_hold_counters()
 
         return {
             "exercise": self.exercise,
@@ -114,7 +124,7 @@ def compute_angle_deg(
     point_b: np.ndarray,
     point_c: np.ndarray,
 ) -> float:
-    """Compute the angle (in degrees, 0-180) at vertex `point_b` between BA and BC."""
+    """Compute the planar or 3D angle (in degrees, 0–180) at vertex `point_b`."""
     ba = np.asarray(point_a, dtype=np.float64) - np.asarray(point_b, dtype=np.float64)
     bc = np.asarray(point_c, dtype=np.float64) - np.asarray(point_b, dtype=np.float64)
 
@@ -129,7 +139,10 @@ def compute_angle_deg(
 
 
 def landmarks_to_array(pose_landmarks: list[Any]) -> np.ndarray:
-    """Convert 33 normalized landmarks into a (33, 5) float64 array [x, y, z, visibility, presence]."""
+    """Convert normalized pose landmarks into an `(N, 5)` float64 array.
+
+    Columns: `[x_norm, y_norm, z_norm, visibility, presence]`.
+    """
     rows = [
         [
             float(lm.x),
@@ -150,7 +163,7 @@ def landmarks_to_pixel_coords(
     offset_x: int = 0,
     offset_y: int = 0,
 ) -> np.ndarray:
-    """Map normalized (x, y) coordinates back to full-frame pixel coordinates (33, 2)."""
+    """Map normalized `(x, y)` coordinates to full-frame pixel coordinates `(N, 2)`."""
     pts = np.empty((landmarks_norm.shape[0], 2), dtype=np.float64)
     pts[:, 0] = landmarks_norm[:, 0] * frame_width + offset_x
     pts[:, 1] = landmarks_norm[:, 1] * frame_height + offset_y
@@ -159,10 +172,11 @@ def landmarks_to_pixel_coords(
 
 def _is_landmark_reliable(
     lm_row: np.ndarray,
+    *,
     min_confidence: float = 0.65,
     require_in_frame: bool = True,
 ) -> bool:
-    """Check whether a landmark is visibly detected inside the ROI bounds."""
+    """Return True if a single landmark row meets confidence and ROI bounds."""
     x, y, _, visibility, presence = lm_row
     if min(visibility, presence) < min_confidence:
         return False
@@ -173,10 +187,11 @@ def _is_landmark_reliable(
 
 def compute_visible_angles(
     landmarks_norm: np.ndarray,
+    *,
     min_confidence: float = 0.65,
     use_3d: bool = False,
 ) -> dict[str, float]:
-    """Compute only the joint angles whose 3 landmarks pass visibility/in-frame checks."""
+    """Compute joint angles only when all three joints in a triplet are reliable."""
     cols = [0, 1, 2] if use_3d else [0, 1]
     coords = landmarks_norm[:, cols]
     angles: dict[str, float] = {}
@@ -197,11 +212,12 @@ def compute_visible_angles(
 
 
 class PoseDetector:
-    """MediaPipe PoseLandmarker wrapper for real-time VIDEO stream inference."""
+    """MediaPipe `PoseLandmarker` wrapper configured for `RunningMode.VIDEO`."""
 
     def __init__(
         self,
         model_path: str = "pose_landmarker_lite.task",
+        *,
         num_poses: int = 1,
         min_detection_confidence: float = 0.55,
         min_presence_confidence: float = 0.55,
@@ -210,6 +226,11 @@ class PoseDetector:
         compute_angles: bool = True,
         use_3d_angles: bool = False,
     ) -> None:
+        if num_poses < 1:
+            raise ValueError("num_poses must be at least 1.")
+        if not (0.0 <= min_joint_confidence <= 1.0):
+            raise ValueError("min_joint_confidence must be in [0.0, 1.0].")
+
         self.model_path = model_path
         self.min_joint_confidence = min_joint_confidence
         self.compute_angles = compute_angles
@@ -227,7 +248,7 @@ class PoseDetector:
         self._landmarker = PoseLandmarker.create_from_options(options)
 
     def detect(self, rgb_frame: np.ndarray, timestamp_ms: int) -> PoseDetectionResult:
-        """Run pose detection on an RGB frame with a monotonically increasing timestamp_ms."""
+        """Run pose inference on an `HxWx3` uint8 RGB frame with monotonic `timestamp_ms`."""
         if rgb_frame.ndim != 3 or rgb_frame.shape[2] != 3:
             raise ValueError(f"Expected HxWx3 RGB frame, got shape {rgb_frame.shape}")
 
@@ -248,7 +269,6 @@ class PoseDetector:
         primary_landmarks = detection.pose_landmarks[0]
         lm_array = landmarks_to_array(primary_landmarks)
 
-        # Require at least shoulders to be reliably visible before calling it a full/upper body pose
         shoulders_ok = _is_landmark_reliable(
             lm_array[POSE_LANDMARK_INDEX["left_shoulder"]],
             min_confidence=self.min_joint_confidence,
@@ -267,7 +287,7 @@ class PoseDetector:
             else {}
         )
 
-        body_visible = shoulders_ok or (len(angles) > 0)
+        body_visible = bool(shoulders_ok or angles)
         status = "POSE DETECTED" if body_visible else "FACE ONLY (STEP BACK)"
 
         return PoseDetectionResult(
@@ -275,17 +295,17 @@ class PoseDetector:
             body_visible=body_visible,
             raw_landmarks=detection.pose_landmarks,
             landmarks_norm=lm_array,
-            angles_deg=angles if angles else None,
+            angles_deg=angles or None,
             status_label=status,
         )
 
     def close(self) -> None:
-        """Release MediaPipe landmarker resources."""
+        """Release underlying MediaPipe landmarker resources."""
         if self._landmarker is not None:
             self._landmarker.close()
 
     def __enter__(self) -> PoseDetector:
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
         self.close()

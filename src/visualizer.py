@@ -25,7 +25,7 @@ class FPSTracker:
         self.fps: float = 0.0
 
     def tick(self) -> float:
-        """Update timer for a processed frame and return smoothed FPS."""
+        """Advance the timer for a processed frame and return smoothed FPS."""
         now = time.perf_counter()
         if self._last_time is not None:
             dt = now - self._last_time
@@ -40,14 +40,25 @@ class FPSTracker:
         return self.fps
 
 
+def _resolve_status_color(status_text: str) -> tuple[int, int, int]:
+    """Choose a high-contrast BGR status badge color based on detection status."""
+    upper = status_text.strip().upper()
+    if upper == "POSE DETECTED":
+        return (0, 220, 0)
+    if upper.startswith("FACE ONLY"):
+        return (0, 200, 255)
+    return (0, 120, 255)
+
+
 def draw_pose_landmarks(
     frame: np.ndarray,
     pose_landmarks_list: list[Any] | None,
+    *,
     connection_color: tuple[int, int, int] = (0, 255, 0),
     connection_thickness: int = 2,
 ) -> np.ndarray:
     """Draw MediaPipe pose landmarks and skeleton connections onto `frame`."""
-    if not pose_landmarks_list:
+    if not pose_landmarks_list or frame.size == 0:
         return frame
 
     landmark_style = drawing_styles.get_default_pose_landmarks_style()
@@ -71,18 +82,23 @@ def draw_roi_box(
     frame: np.ndarray,
     roi_offset: tuple[int, int],
     roi_size: tuple[int, int],
+    *,
     color: tuple[int, int, int] = (255, 200, 0),
     thickness: int = 2,
     label: str = "ROI",
 ) -> np.ndarray:
-    """Draw an active Region-of-Interest rectangle and label onto `frame`."""
+    """Draw an active Region-of-Interest rectangle and optional label onto `frame`."""
     ox, oy = roi_offset
     rw, rh = roi_size
-    if rw <= 0 or rh <= 0:
+    if rw <= 0 or rh <= 0 or frame.size == 0:
         return frame
 
-    x1, y1 = ox, oy
-    x2, y2 = ox + rw, oy + rh
+    h, w = frame.shape[:2]
+    x1 = max(0, min(w - 1, ox))
+    y1 = max(0, min(h - 1, oy))
+    x2 = max(x1 + 1, min(w - 1, ox + rw))
+    y2 = max(y1 + 1, min(h - 1, oy + rh))
+
     cv2.rectangle(frame, (x1, y1), (x2, y2), color, thickness)
 
     if label:
@@ -104,11 +120,15 @@ def draw_hud(
     frame: np.ndarray,
     fps: float,
     status_text: str,
+    *,
     status_color: tuple[int, int, int] = (0, 220, 0),
     angles_deg: dict[str, float] | None = None,
     extra_lines: list[str] | None = None,
 ) -> np.ndarray:
-    """Render a compact top-left status HUD with FPS, pose status, and visible joint angles."""
+    """Render a translucent top-left HUD displaying FPS, pose status, and metrics."""
+    if frame.size == 0:
+        return frame
+
     lines: list[tuple[str, tuple[int, int, int]]] = [
         (f"FPS: {fps:.1f}", (255, 255, 255)),
         (f"Status: {status_text}", status_color),
@@ -138,8 +158,8 @@ def draw_hud(
     sub = frame[10:y2, 10:x2]
     if sub.size > 0:
         dark_rect = np.full_like(sub, 20)
-        cv2.addWeighted(dark_rect, 0.78, sub, 0.22, 0, sub)
-        
+        cv2.addWeighted(dark_rect, 0.55, sub, 0.45, 0, sub)
+
     y_cursor = 10 + pad_y + 15
     for text, color in lines:
         cv2.putText(
@@ -163,38 +183,41 @@ def render_frame(
     roi_offset: tuple[int, int],
     fps: float,
     status_text: str,
+    *,
     pose_landmarks_list: list[Any] | None = None,
     angles_deg: dict[str, float] | None = None,
     draw_roi: bool = False,
     extra_lines: list[str] | None = None,
 ) -> np.ndarray:
-    """Composite annotated ROI back onto `display_frame` and draw ROI box + HUD."""
+    """Composite annotated ROI landmarks onto `display_frame` and draw ROI + HUD."""
     output = display_frame.copy()
     ox, oy = roi_offset
+    rh, rw = roi_frame.shape[:2]
 
-    if pose_landmarks_list:
+    if pose_landmarks_list and rh > 0 and rw > 0:
         annotated_roi = roi_frame.copy()
         draw_pose_landmarks(annotated_roi, pose_landmarks_list)
-        rh, rw = annotated_roi.shape[:2]
-        output[oy : oy + rh, ox : ox + rw] = annotated_roi
+        dh, dw = output.shape[:2]
+        paste_x1 = max(0, ox)
+        paste_y1 = max(0, oy)
+        paste_x2 = min(dw, ox + rw)
+        paste_y2 = min(dh, oy + rh)
+        if paste_x2 > paste_x1 and paste_y2 > paste_y1:
+            src_x1 = paste_x1 - ox
+            src_y1 = paste_y1 - oy
+            output[paste_y1:paste_y2, paste_x1:paste_x2] = annotated_roi[
+                src_y1 : src_y1 + (paste_y2 - paste_y1),
+                src_x1 : src_x1 + (paste_x2 - paste_x1),
+            ]
 
     if draw_roi and (ox > 0 or oy > 0 or roi_frame.shape[:2] != display_frame.shape[:2]):
-        rh, rw = roi_frame.shape[:2]
         draw_roi_box(output, (ox, oy), (rw, rh))
-
-    upper = status_text.upper()
-    if upper == "POSE DETECTED":
-        status_color = (0, 220, 0)
-    elif upper.startswith("FACE ONLY"):
-        status_color = (0, 200, 255)
-    else:
-        status_color = (0, 120, 255)
 
     draw_hud(
         output,
         fps=fps,
         status_text=status_text,
-        status_color=status_color,
+        status_color=_resolve_status_color(status_text),
         angles_deg=angles_deg,
         extra_lines=extra_lines,
     )
