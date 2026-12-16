@@ -216,7 +216,7 @@ class PoseDetector:
 
     def __init__(
         self,
-        model_path: str = "pose_landmarker_lite.task",
+        model_path: str = "pose_landmarker_full.task",
         *,
         num_poses: int = 1,
         min_detection_confidence: float = 0.55,

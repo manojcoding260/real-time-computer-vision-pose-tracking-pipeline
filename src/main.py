@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 import sys
 import time
+
+# Ensure project root is importable when launched directly via editor Play button
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
 
 import cv2
 
@@ -12,6 +18,20 @@ from src.capture import StreamCaptureError, VideoCaptureStream
 from src.pose_detector import PoseDetector, RepCounterState
 from src.preprocess import ROI, preprocess_frame
 from src.visualizer import FPSTracker, render_frame
+
+DEFAULT_ROI_STR = "0.15,0.05,0.85,0.95"
+DEFAULT_RESOLUTION = "480p"
+DEFAULT_MODEL = "pose_landmarker_lite.task"
+
+AVAILABLE_RESOLUTIONS: dict[str, int] = {
+    "480p": 480,
+    "720p": 1280,
+    "1080p": 1920,
+}
+AVAILABLE_MODELS: tuple[str, ...] = (
+    "pose_landmarker_lite.task",
+    "pose_landmarker_full.task",
+)
 
 
 def _select_exercise_angle(angles_deg: dict[str, float] | None, exercise: str) -> float | None:
@@ -56,6 +76,61 @@ def parse_roi(raw_roi: str | None) -> ROI | None:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
+def parse_width(raw_width: str) -> int:
+    """Parse resolution presets ('480p', '720p', '1080p') or a positive integer width."""
+    cleaned = raw_width.strip().lower()
+    if cleaned in AVAILABLE_RESOLUTIONS:
+        return AVAILABLE_RESOLUTIONS[cleaned]
+    try:
+        width = int(cleaned)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"Resolution must be 480p, 720p, 1080p, or a positive integer width, got {raw_width!r}"
+        ) from exc
+    if width <= 0:
+        raise argparse.ArgumentTypeError(f"Width must be positive, got {width}")
+    return width
+
+
+def prompt_runtime_options(args: argparse.Namespace) -> None:
+    """Interactively prompt for resolution and model when not explicitly passed via CLI."""
+    print(f"available resolution : {','.join(AVAILABLE_RESOLUTIONS.keys())}")
+    if args.width is None:
+        while True:
+            raw_res = input("resolution : ").strip()
+            if not raw_res:
+                args.width = AVAILABLE_RESOLUTIONS[DEFAULT_RESOLUTION]
+                print(f"-> using default resolution: {DEFAULT_RESOLUTION}")
+                break
+            try:
+                args.width = parse_width(raw_res)
+                break
+            except argparse.ArgumentTypeError as exc:
+                print(f"Invalid resolution ({exc}). Please enter 480p, 720p, or 1080p.")
+    else:
+        print(f"resolution : {args.width}")
+
+    print(f"available model : {','.join(AVAILABLE_MODELS)}")
+    if args.model is None:
+        while True:
+            raw_model = input("model : ").strip()
+            if not raw_model:
+                args.model = DEFAULT_MODEL
+                print(f"-> using default model: {DEFAULT_MODEL}")
+                break
+            # Allow typing shorthand ('lite' / 'full') or full filename
+            if raw_model.lower() == "lite":
+                args.model = "pose_landmarker_lite.task"
+                break
+            if raw_model.lower() == "full":
+                args.model = "pose_landmarker_full.task"
+                break
+            args.model = raw_model
+            break
+    else:
+        print(f"model : {args.model}")
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Real-Time Computer Vision & Pose Tracking Pipeline"
@@ -67,14 +142,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--model",
-        default="pose_landmarker_lite.task",
-        help="Path to MediaPipe PoseLandmarker .task model file.",
+        default=None,
+        help="Path to MediaPipe PoseLandmarker .task model file (prompts if omitted).",
     )
     parser.add_argument(
         "--width",
-        type=int,
-        default=480,
-        help="Target processing width in pixels for ~30 FPS throughput (default: 480).",
+        type=parse_width,
+        default=None,
+        help="Target resolution ('480p', '720p', '1080p') or pixel width (prompts if omitted).",
     )
     parser.add_argument(
         "--target-fps",
@@ -90,13 +165,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--roi",
-        default=None,
-        help="Optional normalized ROI 'x1,y1,x2,y2' (e.g., '0.15,0.05,0.85,0.95').",
+        default=DEFAULT_ROI_STR,
+        help=f"Normalized ROI 'x1,y1,x2,y2' (default: {DEFAULT_ROI_STR}).",
     )
     parser.add_argument(
         "--draw-roi",
         action="store_true",
-        help="Draw the ROI bounding box on the output frame when --roi is set.",
+        default=True,
+        help="Draw the ROI bounding box on the output frame (default: True).",
+    )
+    parser.add_argument(
+        "--no-draw-roi",
+        action="store_false",
+        dest="draw_roi",
+        help="Disable drawing the ROI bounding box on the output frame.",
     )
     parser.add_argument(
         "--no-angles",
@@ -117,6 +199,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def run_pipeline(args: argparse.Namespace) -> int:
+    prompt_runtime_options(args)
+
     source = parse_source(args.source)
     roi = parse_roi(args.roi)
     fps_tracker = FPSTracker(smoothing=0.15)
@@ -187,7 +271,6 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
                 cv2.imshow(args.window_name, output)
 
-                # Pump Windows GUI messages and handle 'q', ESC, or clicking the window 'X' button
                 key = cv2.waitKey(5) & 0xFF
                 if key in (ord("q"), 27):
                     break
