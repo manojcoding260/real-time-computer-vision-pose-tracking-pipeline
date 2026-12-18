@@ -12,6 +12,7 @@ dependencies = [
     "opencv-python>=4.9.0",
     "mediapipe>=0.10.31",
     "numpy>=1.26.0",
+    "PySide6>=6.6.0",
 ]
 
 [project.optional-dependencies]
@@ -21,6 +22,9 @@ dev = [
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+pose_pipeline = ["py.typed", "resources/models/*.task"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
