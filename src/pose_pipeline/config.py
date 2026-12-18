@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from pose_pipeline.preprocess import ROI
@@ -14,6 +14,7 @@ MODEL_PRESETS: dict[str, str] = {
     "full": "pose_landmarker_full.task",
 }
 
+DEFAULT_ROI: ROI = ROI(0.15, 0.05, 0.85, 0.95)
 SUPPORTED_EXERCISES: tuple[str, ...] = ("squat", "curl")
 SUPPORTED_WIDTHS: tuple[int, ...] = (384, 480, 640, 960, 1280)
 
@@ -48,15 +49,15 @@ def resolve_model_path(model: str) -> Path:
     raise FileNotFoundError(f"PoseLandmarker model file not found: {model!r}")
 
 
-@dataclass
+@dataclass(frozen=True)
 class PipelineConfig:
-    """Validated runtime configuration for the pose tracking pipeline."""
+    """Immutable, validated runtime configuration for the pose tracking pipeline."""
 
     source: int | str = 0
     model: str = "lite"
     target_width: int = 480
     exercise: str = "squat"
-    roi: ROI = field(default_factory=lambda: ROI(0.15, 0.05, 0.85, 0.95))
+    roi: ROI = DEFAULT_ROI
     draw_roi: bool = True
     min_detection_confidence: float = 0.5
     min_tracking_confidence: float = 0.5
@@ -86,6 +87,10 @@ class PipelineConfig:
         ):
             if not (0.0 <= val <= 1.0):
                 raise ValueError(f"{name} must be in [0.0, 1.0], got {val}")
+
+    def with_updates(self, **changes: object) -> PipelineConfig:
+        """Return a new validated `PipelineConfig` with specified fields replaced."""
+        return replace(self, **changes)  # type: ignore[arg-type]
 
     def resolved_model_path(self) -> Path:
         """Return the validated filesystem path to the configured MediaPipe model."""

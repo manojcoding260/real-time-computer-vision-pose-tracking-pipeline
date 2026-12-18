@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 import sys
 import threading
@@ -14,8 +15,10 @@ from PySide6.QtGui import QFont, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QMainWindow,
@@ -24,16 +27,30 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from pose_pipeline.capture import VideoCaptureStream
+from pose_pipeline.capture import StreamCaptureError, VideoCaptureStream, discover_cameras
 from pose_pipeline.config import (
+    DEFAULT_ROI,
     MODEL_PRESETS,
     SUPPORTED_EXERCISES,
     SUPPORTED_WIDTHS,
     PipelineConfig,
 )
 from pose_pipeline.pose_detector import PoseDetector, RepCounterState
-from pose_pipeline.preprocess import preprocess_frame
+from pose_pipeline.preprocess import ROI, preprocess_frame
 from pose_pipeline.visualizer import FPSTracker, draw_pose_landmarks, draw_roi_box
+
+logger = logging.getLogger(__name__)
+
+_UI_FONT_FAMILIES: list[str] = ["Segoe UI", "Inter", "Helvetica Neue", "Arial"]
+
+
+def _ui_font(point_size: int, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
+    """Create a cross-platform sans-serif font with reliable fallbacks."""
+    font = QFont()
+    font.setFamilies(_UI_FONT_FAMILIES)
+    font.setPointSize(point_size)
+    font.setWeight(weight)
+    return font
 
 
 class PipelineWorker(QThread):
@@ -43,14 +60,20 @@ class PipelineWorker(QThread):
     status_error = Signal(str)
     state_changed = Signal(str)
 
-    def __init__(self, config: PipelineConfig) -> None:
+    def __init__(self, initial_config: PipelineConfig) -> None:
         super().__init__()
-        self.config = config
+        self._initial_config = initial_config
         self._running = True
         self._pause_event = threading.Event()
-        self._pause_event.set()  # Unpaused by default
-        self._reset_requested = False
-        self.rep_counter = RepCounterState(exercise=config.exercise)
+        self._pause_event.set()
+
+        # Runtime parameters owned by the worker loop; GUI thread writes only to _pending
+        self._param_lock = threading.Lock()
+        self._pending_exercise: str | None = None
+        self._pending_width: int | None = None
+        self._pending_roi: ROI | None = None
+        self._pending_draw_roi: bool | None = None
+        self._pending_reset_reps = False
 
     @property
     def is_paused(self) -> bool:
@@ -65,47 +88,98 @@ class PipelineWorker(QThread):
         self.state_changed.emit("RUNNING")
 
     def request_reset_reps(self) -> None:
-        self._reset_requested = True
+        with self._param_lock:
+            self._pending_reset_reps = True
 
-    def set_exercise(self, exercise: str) -> None:
-        self.config.exercise = exercise
-        self.rep_counter = RepCounterState(exercise=exercise)
+    def request_exercise(self, exercise: str) -> None:
+        if exercise not in SUPPORTED_EXERCISES:
+            raise ValueError(f"Unsupported exercise: {exercise!r}")
+        with self._param_lock:
+            self._pending_exercise = exercise
 
-    def set_width(self, width: int) -> None:
-        self.config.target_width = width
+    def request_width(self, width: int) -> None:
+        if width <= 0:
+            raise ValueError(f"target_width must be positive, got {width}")
+        with self._param_lock:
+            self._pending_width = width
+
+    def request_roi(self, roi: ROI) -> None:
+        with self._param_lock:
+            self._pending_roi = roi
+
+    def request_draw_roi(self, enabled: bool) -> None:
+        with self._param_lock:
+            self._pending_draw_roi = enabled
 
     def stop(self) -> None:
         self._running = False
-        self._pause_event.set()  # Unblock if paused so thread can exit
+        self._pause_event.set()
 
-    def _select_angle(self, angles: dict[str, float] | None) -> float | None:
+    def _drain_updates(
+        self,
+        exercise: str,
+        target_width: int,
+        roi: ROI,
+        draw_roi: bool,
+        rep_counter: RepCounterState,
+    ) -> tuple[str, int, ROI, bool, RepCounterState]:
+        """Apply pending parameter updates atomically inside the worker thread."""
+        with self._param_lock:
+            if self._pending_exercise is not None and self._pending_exercise != exercise:
+                exercise = self._pending_exercise
+                rep_counter = RepCounterState(exercise=exercise)
+            self._pending_exercise = None
+
+            if self._pending_width is not None:
+                target_width = self._pending_width
+                self._pending_width = None
+
+            if self._pending_roi is not None:
+                roi = self._pending_roi
+                self._pending_roi = None
+
+            if self._pending_draw_roi is not None:
+                draw_roi = self._pending_draw_roi
+                self._pending_draw_roi = None
+
+            if self._pending_reset_reps:
+                rep_counter.reps = 0
+                rep_counter.stage = "UP"
+                rep_counter.reset_hold_counters()
+                self._pending_reset_reps = False
+
+        return exercise, target_width, roi, draw_roi, rep_counter
+
+    @staticmethod
+    def _select_angle(angles: dict[str, float] | None, exercise: str) -> float | None:
         if not angles:
             return None
-        keys = (
-            ("left_knee", "right_knee")
-            if self.config.exercise == "squat"
-            else ("left_elbow", "right_elbow")
-        )
+        keys = ("left_knee", "right_knee") if exercise == "squat" else ("left_elbow", "right_elbow")
         vals = [angles[k] for k in keys if k in angles]
         return sum(vals) / len(vals) if vals else None
 
     def run(self) -> None:
+        cfg = self._initial_config
+        exercise = cfg.exercise
+        target_width = cfg.target_width
+        roi = cfg.roi
+        draw_roi = cfg.draw_roi
+        rep_counter = RepCounterState(exercise=exercise)
+
         fps_tracker = FPSTracker(smoothing=0.15)
         start_time = time.perf_counter()
         last_ts = -1
 
         try:
-            model_path = str(self.config.resolved_model_path())
+            model_path = str(cfg.resolved_model_path())
+            logger.info("Worker starting: source=%r model=%r", cfg.source, cfg.model)
             self.state_changed.emit("RUNNING")
             with (
-                VideoCaptureStream(
-                    source=self.config.source,
-                    reconnect=self.config.reconnect,
-                ) as stream,
+                VideoCaptureStream(source=cfg.source, reconnect=cfg.reconnect) as stream,
                 PoseDetector(
                     model_path=model_path,
-                    min_detection_confidence=self.config.min_detection_confidence,
-                    min_tracking_confidence=self.config.min_tracking_confidence,
+                    min_detection_confidence=cfg.min_detection_confidence,
+                    min_tracking_confidence=cfg.min_tracking_confidence,
                     compute_angles=True,
                 ) as detector,
             ):
@@ -113,22 +187,16 @@ class PipelineWorker(QThread):
                     if not self._running:
                         break
 
-                    # Block cleanly while paused without dropping the stream
                     while self.is_paused and self._running:
                         self._pause_event.wait(timeout=0.1)
                     if not self._running:
                         break
 
-                    if self._reset_requested:
-                        self.rep_counter.reps = 0
-                        self.rep_counter.stage = "UP"
-                        self._reset_requested = False
-
-                    prep = preprocess_frame(
-                        frame,
-                        target_width=self.config.target_width,
-                        roi=self.config.roi,
+                    exercise, target_width, roi, draw_roi, rep_counter = self._drain_updates(
+                        exercise, target_width, roi, draw_roi, rep_counter
                     )
+
+                    prep = preprocess_frame(frame, target_width=target_width, roi=roi)
                     elapsed_ms = int((time.perf_counter() - start_time) * 1000)
                     if elapsed_ms <= last_ts:
                         elapsed_ms = last_ts + 1
@@ -146,28 +214,35 @@ class PipelineWorker(QThread):
                         draw_pose_landmarks(annotated, det.raw_landmarks)
                         output[oy : oy + rh, ox : ox + rw] = annotated
 
-                    if self.config.draw_roi:
+                    if draw_roi:
                         draw_roi_box(output, (ox, oy), (rw, rh), color=(255, 214, 10), thickness=1)
 
-                    angle = self._select_angle(det.angles_deg if det.body_visible else None)
-                    self.rep_counter.update(angle)
+                    angle = self._select_angle(det.angles_deg if det.body_visible else None, exercise)
+                    rep_counter.update(angle)
 
                     self.frame_ready.emit(
                         output,
                         det.status_label,
                         fps,
-                        self.rep_counter.reps,
-                        self.rep_counter.stage,
+                        rep_counter.reps,
+                        rep_counter.stage,
                         det.angles_deg if det.body_visible else None,
                     )
-        except Exception as exc:  # noqa: BLE001
-            self.status_error.emit(str(exc))
+        except StreamCaptureError as exc:
+            logger.warning("Stream capture failure for source %r: %s", cfg.source, exc)
+            self.status_error.emit(f"Unable to open video source ({cfg.source!r}).")
+        except FileNotFoundError as exc:
+            logger.error("Missing model or resource: %s", exc)
+            self.status_error.emit("Pose model file is missing.")
+        except Exception:  # noqa: BLE001
+            logger.exception("Unexpected PipelineWorker failure")
+            self.status_error.emit("Unexpected pipeline error. Check logs for details.")
         finally:
             self.state_changed.emit("STOPPED")
 
 
 class GlassCard(QFrame):
-    """Translucent Apple-style card container."""
+    """Translucent card container."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -183,7 +258,7 @@ class GlassCard(QFrame):
 
 
 class PoseStudioWindow(QMainWindow):
-    """Main desktop window with persistent settings, source selection, and telemetry."""
+    """Main desktop window with persistent settings, source selection, ROI editor, and telemetry."""
 
     def __init__(
         self,
@@ -197,8 +272,9 @@ class PoseStudioWindow(QMainWindow):
         self.worker: PipelineWorker | None = None
 
         self.setWindowTitle("Pose Studio")
-        self.setMinimumSize(780, 560)
-        self.resize(1160, 720)
+        self.setMinimumSize(820, 620)
+        self.resize(1200, 760)
+        self.setFont(_ui_font(10))
         self.setStyleSheet("background-color: #0B0D10; color: #F5F7FA;")
 
         central = QWidget()
@@ -208,7 +284,7 @@ class PoseStudioWindow(QMainWindow):
         root_layout.setSpacing(16)
 
         # Video canvas
-        self.video_label = QLabel("Initializing camera...")
+        self.video_label = QLabel("Initializing video pipeline...")
         self.video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.video_label.setStyleSheet(
             "background-color: #11141A; border-radius: 18px; border: 1px solid rgba(255,255,255,0.08);"
@@ -217,13 +293,13 @@ class PoseStudioWindow(QMainWindow):
 
         # Right inspector panel
         inspector = GlassCard()
-        inspector.setFixedWidth(296)
+        inspector.setFixedWidth(316)
         side = QVBoxLayout(inspector)
         side.setContentsMargins(18, 18, 18, 18)
-        side.setSpacing(10)
+        side.setSpacing(8)
 
         title = QLabel("Telemetry")
-        title.setFont(QFont("SF Pro Display", 18, QFont.Weight.DemiBold))
+        title.setFont(_ui_font(16, QFont.Weight.DemiBold))
         side.addWidget(title)
 
         self.status_pill = QLabel("WAITING")
@@ -234,7 +310,7 @@ class PoseStudioWindow(QMainWindow):
         side.addWidget(self.status_pill)
 
         self.rep_value = QLabel("0")
-        self.rep_value.setFont(QFont("SF Pro Display", 42, QFont.Weight.Bold))
+        self.rep_value.setFont(_ui_font(38, QFont.Weight.Bold))
         self.rep_label = QLabel("COMPLETED REPS")
         self.rep_label.setStyleSheet("color: #8E95A2; font-size: 11px; letter-spacing: 1px;")
         side.addWidget(self.rep_value)
@@ -243,7 +319,7 @@ class PoseStudioWindow(QMainWindow):
         self.fps_label = QLabel("FPS: --")
         self.angles_label = QLabel("Joints: Waiting for ROI")
         self.angles_label.setWordWrap(True)
-        self.angles_label.setStyleSheet("color: #C7D0DC; font-size: 13px;")
+        self.angles_label.setStyleSheet("color: #C7D0DC; font-size: 12px;")
         side.addWidget(self.fps_label)
         side.addWidget(self.angles_label)
 
@@ -253,11 +329,12 @@ class PoseStudioWindow(QMainWindow):
         side.addWidget(QLabel("Input Source"))
         source_row = QHBoxLayout()
         self.camera_combo = QComboBox()
-        self.camera_combo.addItems(["Camera 0", "Camera 1", "Camera 2"])
-        if isinstance(self.config.source, int) and 0 <= self.config.source <= 2:
-            self.camera_combo.setCurrentIndex(self.config.source)
         self.camera_combo.currentIndexChanged.connect(self._on_camera_changed)
         source_row.addWidget(self.camera_combo, stretch=1)
+
+        self.refresh_cam_btn = QPushButton("Refresh")
+        self.refresh_cam_btn.clicked.connect(self.refresh_cameras)
+        source_row.addWidget(self.refresh_cam_btn)
 
         self.open_video_btn = QPushButton("Video...")
         self.open_video_btn.clicked.connect(self._on_open_video)
@@ -269,7 +346,7 @@ class PoseStudioWindow(QMainWindow):
         self.source_label.setWordWrap(True)
         side.addWidget(self.source_label)
 
-        # Model Selector
+        # Model, Exercise, Width
         side.addWidget(QLabel("Pose Model"))
         self.model_combo = QComboBox()
         self.model_combo.addItems(list(MODEL_PRESETS.keys()))
@@ -277,23 +354,50 @@ class PoseStudioWindow(QMainWindow):
         self.model_combo.currentTextChanged.connect(self._on_model_changed)
         side.addWidget(self.model_combo)
 
-        # Exercise Selector
-        side.addWidget(QLabel("Exercise"))
+        row_ew = QHBoxLayout()
+        col_e = QVBoxLayout()
+        col_e.addWidget(QLabel("Exercise"))
         self.exercise_combo = QComboBox()
         self.exercise_combo.addItems(list(SUPPORTED_EXERCISES))
         self.exercise_combo.setCurrentText(self.config.exercise)
         self.exercise_combo.currentTextChanged.connect(self._on_exercise_changed)
-        side.addWidget(self.exercise_combo)
+        col_e.addWidget(self.exercise_combo)
 
-        # Processing Width Selector
-        side.addWidget(QLabel("Processing Width"))
+        col_w = QVBoxLayout()
+        col_w.addWidget(QLabel("Width"))
         self.width_combo = QComboBox()
         self.width_combo.addItems([str(w) for w in SUPPORTED_WIDTHS])
         self.width_combo.setCurrentText(str(self.config.target_width))
         self.width_combo.currentTextChanged.connect(self._on_width_changed)
-        side.addWidget(self.width_combo)
+        col_w.addWidget(self.width_combo)
+        row_ew.addLayout(col_e)
+        row_ew.addLayout(col_w)
+        side.addLayout(row_ew)
 
-        # Transport Controls
+        # ROI Editor
+        roi_header = QHBoxLayout()
+        roi_header.addWidget(QLabel("ROI Bounds (0.0 - 1.0)"))
+        self.reset_roi_btn = QPushButton("Reset ROI")
+        self.reset_roi_btn.clicked.connect(self._on_reset_roi)
+        roi_header.addWidget(self.reset_roi_btn)
+        side.addLayout(roi_header)
+
+        roi_grid = QGridLayout()
+        self.roi_x1_spin = self._make_roi_spinbox(self.config.roi.x1)
+        self.roi_y1_spin = self._make_roi_spinbox(self.config.roi.y1)
+        self.roi_x2_spin = self._make_roi_spinbox(self.config.roi.x2)
+        self.roi_y2_spin = self._make_roi_spinbox(self.config.roi.y2)
+        roi_grid.addWidget(QLabel("L"), 0, 0)
+        roi_grid.addWidget(self.roi_x1_spin, 0, 1)
+        roi_grid.addWidget(QLabel("T"), 0, 2)
+        roi_grid.addWidget(self.roi_y1_spin, 0, 3)
+        roi_grid.addWidget(QLabel("R"), 1, 0)
+        roi_grid.addWidget(self.roi_x2_spin, 1, 1)
+        roi_grid.addWidget(QLabel("B"), 1, 2)
+        roi_grid.addWidget(self.roi_y2_spin, 1, 3)
+        side.addLayout(roi_grid)
+
+        # Transport & Action Controls
         transport_row = QHBoxLayout()
         self.pause_btn = QPushButton("Pause")
         self.pause_btn.clicked.connect(self._on_toggle_pause)
@@ -303,31 +407,50 @@ class PoseStudioWindow(QMainWindow):
         transport_row.addWidget(self.stop_btn)
         side.addLayout(transport_row)
 
-        self.roi_btn = QPushButton("Toggle ROI Box")
+        actions_row = QHBoxLayout()
+        self.roi_btn = QPushButton("Toggle ROI")
         self.roi_btn.clicked.connect(self._on_toggle_roi)
         self.reset_btn = QPushButton("Reset Reps")
         self.reset_btn.clicked.connect(self._on_reset_reps)
+        actions_row.addWidget(self.roi_btn)
+        actions_row.addWidget(self.reset_btn)
+        side.addLayout(actions_row)
 
         btn_style = """
             QPushButton {
                 background-color: rgba(255, 255, 255, 0.10);
                 border: 1px solid rgba(255, 255, 255, 0.14);
-                border-radius: 10px;
-                padding: 8px 10px;
+                border-radius: 8px;
+                padding: 7px 9px;
                 font-weight: 600;
             }
             QPushButton:hover { background-color: rgba(255, 255, 255, 0.18); }
         """
-        for btn in (self.open_video_btn, self.pause_btn, self.stop_btn, self.roi_btn, self.reset_btn):
+        for btn in (
+            self.refresh_cam_btn,
+            self.open_video_btn,
+            self.reset_roi_btn,
+            self.pause_btn,
+            self.stop_btn,
+            self.roi_btn,
+            self.reset_btn,
+        ):
             btn.setStyleSheet(btn_style)
-
-        side.addWidget(self.roi_btn)
-        side.addWidget(self.reset_btn)
 
         root_layout.addWidget(inspector, stretch=0)
 
+        self.refresh_cameras()
         if auto_start:
             self.start_pipeline()
+
+    def _make_roi_spinbox(self, initial: float) -> QDoubleSpinBox:
+        spin = QDoubleSpinBox()
+        spin.setRange(0.0, 1.0)
+        spin.setSingleStep(0.05)
+        spin.setDecimals(2)
+        spin.setValue(initial)
+        spin.valueChanged.connect(self._on_roi_changed)
+        return spin
 
     def _load_config(self) -> PipelineConfig:
         raw_source = self.settings.value("source", 0)
@@ -360,11 +483,22 @@ class PoseStudioWindow(QMainWindow):
         raw_draw_roi = self.settings.value("draw_roi", True)
         draw_roi = raw_draw_roi in (True, "true", "True", 1, "1")
 
+        try:
+            roi = ROI(
+                x1=float(str(self.settings.value("roi_x1", DEFAULT_ROI.x1))),
+                y1=float(str(self.settings.value("roi_y1", DEFAULT_ROI.y1))),
+                x2=float(str(self.settings.value("roi_x2", DEFAULT_ROI.x2))),
+                y2=float(str(self.settings.value("roi_y2", DEFAULT_ROI.y2))),
+            )
+        except ValueError:
+            roi = DEFAULT_ROI
+
         return PipelineConfig(
             source=source,
             model=model,
             target_width=width,
             exercise=exercise,
+            roi=roi,
             draw_roi=draw_roi,
         )
 
@@ -374,12 +508,36 @@ class PoseStudioWindow(QMainWindow):
         self.settings.setValue("exercise", self.config.exercise)
         self.settings.setValue("target_width", self.config.target_width)
         self.settings.setValue("draw_roi", self.config.draw_roi)
+        self.settings.setValue("roi_x1", self.config.roi.x1)
+        self.settings.setValue("roi_y1", self.config.roi.y1)
+        self.settings.setValue("roi_x2", self.config.roi.x2)
+        self.settings.setValue("roi_y2", self.config.roi.y2)
 
     @staticmethod
     def _format_source_label(source: int | str) -> str:
         if isinstance(source, int):
             return f"Active: Camera {source}"
         return f"Active: {Path(source).name}"
+
+    def refresh_cameras(self) -> None:
+        """Discover available cameras and populate the camera selector."""
+        cameras = discover_cameras()
+        self.camera_combo.blockSignals(True)
+        self.camera_combo.clear()
+
+        if not cameras:
+            self.camera_combo.addItem("No cameras detected", None)
+            self.camera_combo.setEnabled(False)
+        else:
+            self.camera_combo.setEnabled(True)
+            selected_idx = 0
+            for i, cam in enumerate(cameras):
+                self.camera_combo.addItem(cam.name, cam.index)
+                if isinstance(self.config.source, int) and cam.index == self.config.source:
+                    selected_idx = i
+            self.camera_combo.setCurrentIndex(selected_idx)
+
+        self.camera_combo.blockSignals(False)
 
     def start_pipeline(self) -> None:
         self.stop_pipeline()
@@ -397,9 +555,12 @@ class PoseStudioWindow(QMainWindow):
             self.worker.deleteLater()
             self.worker = None
 
-    def _on_camera_changed(self, index: int) -> None:
-        self.config.source = index
-        self.source_label.setText(self._format_source_label(index))
+    def _on_camera_changed(self, combo_idx: int) -> None:
+        cam_idx = self.camera_combo.itemData(combo_idx)
+        if cam_idx is None:
+            return
+        self.config = self.config.with_updates(source=int(cam_idx))
+        self.source_label.setText(self._format_source_label(self.config.source))
         self._save_config()
         if self.worker is not None:
             self.start_pipeline()
@@ -416,29 +577,57 @@ class PoseStudioWindow(QMainWindow):
         if not Path(file_path).is_file():
             self._on_error(f"Selected file does not exist: {file_path}")
             return
-        self.config.source = file_path
+        self.config = self.config.with_updates(source=file_path)
         self.source_label.setText(self._format_source_label(file_path))
         self._save_config()
         self.start_pipeline()
 
     def _on_model_changed(self, value: str) -> None:
-        self.config.model = value
+        self.config = self.config.with_updates(model=value)
         self._save_config()
         if self.worker is not None:
             self.start_pipeline()
 
     def _on_exercise_changed(self, value: str) -> None:
-        self.config.exercise = value
+        self.config = self.config.with_updates(exercise=value)
         self._save_config()
         if self.worker is not None:
-            self.worker.set_exercise(value)
+            self.worker.request_exercise(value)
 
     def _on_width_changed(self, value: str) -> None:
         width = int(value)
-        self.config.target_width = width
+        self.config = self.config.with_updates(target_width=width)
         self._save_config()
         if self.worker is not None:
-            self.worker.set_width(width)
+            self.worker.request_width(width)
+
+    def _on_roi_changed(self) -> None:
+        x1 = self.roi_x1_spin.value()
+        y1 = self.roi_y1_spin.value()
+        x2 = self.roi_x2_spin.value()
+        y2 = self.roi_y2_spin.value()
+        if x2 - x1 < 0.05 or y2 - y1 < 0.05:
+            return
+        new_roi = ROI(x1=x1, y1=y1, x2=x2, y2=y2)
+        self.config = self.config.with_updates(roi=new_roi)
+        self._save_config()
+        if self.worker is not None:
+            self.worker.request_roi(new_roi)
+
+    def _on_reset_roi(self) -> None:
+        for spin, val in (
+            (self.roi_x1_spin, DEFAULT_ROI.x1),
+            (self.roi_y1_spin, DEFAULT_ROI.y1),
+            (self.roi_x2_spin, DEFAULT_ROI.x2),
+            (self.roi_y2_spin, DEFAULT_ROI.y2),
+        ):
+            spin.blockSignals(True)
+            spin.setValue(val)
+            spin.blockSignals(False)
+        self.config = self.config.with_updates(roi=DEFAULT_ROI)
+        self._save_config()
+        if self.worker is not None:
+            self.worker.request_roi(DEFAULT_ROI)
 
     def _on_toggle_pause(self) -> None:
         if self.worker is None:
@@ -458,8 +647,11 @@ class PoseStudioWindow(QMainWindow):
         self.video_label.setText("Pipeline stopped. Press Start to resume.")
 
     def _on_toggle_roi(self) -> None:
-        self.config.draw_roi = not self.config.draw_roi
+        new_draw = not self.config.draw_roi
+        self.config = self.config.with_updates(draw_roi=new_draw)
         self._save_config()
+        if self.worker is not None:
+            self.worker.request_draw_roi(new_draw)
 
     def _on_reset_reps(self) -> None:
         if self.worker is not None:

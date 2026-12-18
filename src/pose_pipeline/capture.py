@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 import logging
 import time
+from typing import Any
 
 import cv2
 import numpy as np
@@ -23,6 +25,50 @@ _NETWORK_STREAM_PREFIXES: tuple[str, ...] = (
 
 class StreamCaptureError(RuntimeError):
     """Raised when a video source cannot be opened or fails repeatedly."""
+
+
+@dataclass(frozen=True)
+class CameraDevice:
+    """Represents a discovered video capture device."""
+
+    index: int
+    name: str
+
+
+def discover_cameras(
+    *,
+    max_probe: int = 4,
+    probe_opencv: bool = False,
+    qt_devices: Sequence[Any] | None = None,
+) -> list[CameraDevice]:
+    """Discover available camera devices using QtMultimedia or optional OpenCV probing."""
+    devices: list[CameraDevice] = []
+    if qt_devices is None:
+        try:
+            from PySide6.QtMultimedia import QMediaDevices
+
+            qt_devices = list(QMediaDevices.videoInputs())
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("QtMultimedia camera enumeration unavailable: %s", exc)
+            qt_devices = []
+
+    for idx, dev in enumerate(qt_devices):
+        desc = dev.description() if hasattr(dev, "description") else str(dev)
+        label = desc.strip() if isinstance(desc, str) and desc.strip() else f"Camera {idx}"
+        devices.append(CameraDevice(index=idx, name=label))
+
+    if devices or not probe_opencv:
+        return devices
+
+    for idx in range(max(0, max_probe)):
+        cap = cv2.VideoCapture(idx)
+        try:
+            if cap.isOpened():
+                devices.append(CameraDevice(index=idx, name=f"Camera {idx}"))
+        finally:
+            cap.release()
+
+    return devices
 
 
 class VideoCaptureStream:

@@ -2,7 +2,33 @@
 
 from __future__ import annotations
 
-from pose_pipeline.ui.studio_window import main
+import logging
+import sys
+from types import TracebackType
+
+from pose_pipeline.logging_config import configure_logging
+from pose_pipeline.ui.studio_window import main as studio_main
+
+logger = logging.getLogger(__name__)
+
+
+def _handle_uncaught_exception(
+    exc_type: type[BaseException],
+    exc_value: BaseException,
+    exc_traceback: TracebackType | None,
+) -> None:
+    if issubclass(exc_type, KeyboardInterrupt):
+        sys.__excepthook__(exc_type, exc_value, exc_traceback)
+        return
+    logger.critical("Uncaught application exception", exc_info=(exc_type, exc_value, exc_traceback))
+
+
+def main() -> int:
+    configure_logging()
+    sys.excepthook = _handle_uncaught_exception
+    logger.info("Starting Pose Studio")
+    return studio_main()
+
 
 if __name__ == "__main__":
     raise SystemExit(main())
