@@ -4,6 +4,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QApplication
+import pytest
 
 from pose_pipeline.config import DEFAULT_ROI, PipelineConfig
 from pose_pipeline.pose_detector import RepCounterState
@@ -88,3 +89,47 @@ def test_pipeline_worker_thread_safe_param_draining_and_pause() -> None:
     new_rep.reps = 5
     _, _, _, _, reset_rep = worker._drain_updates(ex, w, roi, draw, new_rep)
     assert reset_rep.reps == 0
+
+    # Backpressure flag & stop flag
+    worker._ui_busy.set()
+    worker.mark_ui_done()
+    assert not worker._ui_busy.is_set()
+
+    worker.stop()
+    assert worker.is_stopped
+
+
+def test_alternating_curl_angle_selection_and_thresholds() -> None:
+    # Left elbow flexed (45 deg), right elbow extended (170 deg) -> picks 45.0
+    angles = {"left_elbow": 45.0, "right_elbow": 170.0}
+    selected = PipelineWorker._select_angle(angles, "curl")
+    assert selected == pytest.approx(45.0)
+
+    down_t, up_t = PipelineWorker._exercise_thresholds("curl")
+    counter = RepCounterState(exercise="curl")
+    counter.update(selected, down_threshold=down_t, up_threshold=up_t)
+    counter.update(48.0, down_threshold=down_t, up_threshold=up_t)
+    assert counter.stage == "DOWN"
+    counter.update(165.0, down_threshold=down_t, up_threshold=up_t)
+    counter.update(168.0, down_threshold=down_t, up_threshold=up_t)
+    assert counter.reps == 1
+
+
+def test_studio_window_shrinkable_label_and_backpressure_finally(tmp_path: Path) -> None:
+    _get_app()
+    settings = QSettings(str(tmp_path / "ui.ini"), QSettings.Format.IniFormat)
+    win = PoseStudioWindow(settings=settings, auto_start=False)
+    assert win.video_label.minimumWidth() == 1
+    assert win.video_label.minimumHeight() == 1
+
+    # _on_frame_ready must clear _ui_busy even when passed an invalid frame (finally block)
+    worker = PipelineWorker(win.config)
+    win.worker = worker
+    worker._ui_busy.set()
+    try:
+        win._on_frame_ready(None, "NO POSE", 30.0, 0, "UP", None)  # type: ignore[arg-type]
+    except Exception:
+        pass
+    assert not worker._ui_busy.is_set()
+    win.worker = None
+    win.close()

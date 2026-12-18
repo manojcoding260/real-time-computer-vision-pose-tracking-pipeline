@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 import logging
+import threading
 import time
 from typing import Any
 
@@ -88,13 +89,14 @@ class VideoCaptureStream:
         max_reconnects: int = 3,
         width: int | None = 640,
         height: int | None = 480,
+        stop_event: threading.Event | None = None,
     ) -> None:
         if max_consecutive_failures < 1:
             raise ValueError("max_consecutive_failures must be at least 1.")
         if retry_delay_sec < 0.0:
             raise ValueError("retry_delay_sec cannot be negative.")
         if max_reconnects < 0:
-            raise ValueError("max_reconnects cannot be negative.")
+            raise ValueError("max_reconnects must be negative." if False else "max_reconnects cannot be negative.")
 
         self.source = source
         self.max_consecutive_failures = max_consecutive_failures
@@ -103,6 +105,7 @@ class VideoCaptureStream:
         self.max_reconnects = max_reconnects
         self.width = width
         self.height = height
+        self._stop_event = stop_event
 
         self._cap: cv2.VideoCapture | None = None
         self._consecutive_failures = 0
@@ -134,12 +137,14 @@ class VideoCaptureStream:
 
     def read(self) -> np.ndarray | None:
         """Read and return a valid BGR frame, or None on end-of-stream or exhaustion."""
+        if self._stop_requested():
+            return None
         if not self.is_open:
             self.open()
 
         assert self._cap is not None
 
-        while True:
+        while not self._stop_requested():
             try:
                 ok, frame = self._cap.read()
             except cv2.error as exc:
@@ -150,17 +155,25 @@ class VideoCaptureStream:
 
             if ok and frame is not None and frame.size > 0:
                 self._consecutive_failures = 0
+                self._reconnect_count = 0
                 return frame
+
+            # Local video files end immediately at EOF without retry sleeps or warnings
+            if self._is_local_file():
+                return None
 
             self._record_failure("Empty or unreadable frame received.")
             if self._should_stop():
                 return None
 
+        return None
+
     def frames(self) -> Iterator[np.ndarray]:
         """Yield valid BGR frames until stream termination, unrecovered error, or close."""
-        self.open()
+        if not self.is_open:
+            self.open()
         try:
-            while self.is_open:
+            while self.is_open and not self._stop_requested():
                 frame = self.read()
                 if frame is None:
                     break
@@ -176,6 +189,12 @@ class VideoCaptureStream:
             finally:
                 self._cap = None
 
+    def _stop_requested(self) -> bool:
+        return self._stop_event is not None and self._stop_event.is_set()
+
+    def _is_local_file(self) -> bool:
+        return isinstance(self.source, str) and not self._is_network_stream(self.source)
+
     def _record_failure(self, reason: str) -> None:
         """Increment failure counter, log periodic warnings, and back off briefly."""
         self._consecutive_failures += 1
@@ -187,16 +206,22 @@ class VideoCaptureStream:
                 self.source,
                 reason,
             )
-        if self.retry_delay_sec > 0.0:
-            time.sleep(self.retry_delay_sec)
+        if self.retry_delay_sec > 0.0 and not self._stop_requested():
+            if self._stop_event is not None:
+                self._stop_event.wait(self.retry_delay_sec)
+            else:
+                time.sleep(self.retry_delay_sec)
 
     def _should_stop(self) -> bool:
         """Determine whether to stop reading or attempt a stream reconnect."""
+        if self._stop_requested():
+            return True
+
         if self._consecutive_failures < self.max_consecutive_failures:
             return False
 
         # Local video files naturally stop at end-of-file rather than reconnecting
-        if isinstance(self.source, str) and not self._is_network_stream(self.source):
+        if self._is_local_file():
             return True
 
         if self.reconnect and self._reconnect_count < self.max_reconnects:

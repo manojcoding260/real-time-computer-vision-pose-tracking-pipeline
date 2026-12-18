@@ -190,10 +190,22 @@ def compute_visible_angles(
     *,
     min_confidence: float = 0.65,
     use_3d: bool = False,
+    frame_size: tuple[int, int] | None = None,
 ) -> dict[str, float]:
-    """Compute joint angles only when all three joints in a triplet are reliable."""
+    """Compute joint angles only when all three joints in a triplet are reliable.
+
+    For 2D angles (`use_3d=False`), pass `frame_size=(width, height)` to scale
+    normalized `(x, y)` coordinates into pixel space so non-square frames or ROIs
+    do not distort joint angles.
+    """
     cols = [0, 1, 2] if use_3d else [0, 1]
-    coords = landmarks_norm[:, cols]
+    coords = landmarks_norm[:, cols].astype(np.float64, copy=True)
+    if not use_3d and frame_size is not None:
+        frame_w, frame_h = frame_size
+        if frame_w > 0 and frame_h > 0:
+            coords[:, 0] *= float(frame_w)
+            coords[:, 1] *= float(frame_h)
+
     angles: dict[str, float] = {}
 
     for joint_name, (a_name, b_name, c_name) in JOINT_TRIPLETS.items():
@@ -245,10 +257,12 @@ class PoseDetector:
             min_pose_presence_confidence=min_presence_confidence,
             min_tracking_confidence=min_tracking_confidence,
         )
-        self._landmarker = PoseLandmarker.create_from_options(options)
+        self._landmarker: PoseLandmarker | None = PoseLandmarker.create_from_options(options)
 
     def detect(self, rgb_frame: np.ndarray, timestamp_ms: int) -> PoseDetectionResult:
         """Run pose inference on an `HxWx3` uint8 RGB frame with monotonic `timestamp_ms`."""
+        if self._landmarker is None:
+            raise RuntimeError("PoseDetector has been closed.")
         if rgb_frame.ndim != 3 or rgb_frame.shape[2] != 3:
             raise ValueError(f"Expected HxWx3 RGB frame, got shape {rgb_frame.shape}")
 
@@ -269,25 +283,40 @@ class PoseDetector:
         primary_landmarks = detection.pose_landmarks[0]
         lm_array = landmarks_to_array(primary_landmarks)
 
-        shoulders_ok = _is_landmark_reliable(
-            lm_array[POSE_LANDMARK_INDEX["left_shoulder"]],
-            min_confidence=self.min_joint_confidence,
-        ) or _is_landmark_reliable(
-            lm_array[POSE_LANDMARK_INDEX["right_shoulder"]],
-            min_confidence=self.min_joint_confidence,
+        body_landmark_names = (
+            "left_shoulder",
+            "right_shoulder",
+            "left_elbow",
+            "right_elbow",
+            "left_wrist",
+            "right_wrist",
+            "left_hip",
+            "right_hip",
+            "left_knee",
+            "right_knee",
+            "left_ankle",
+            "right_ankle",
+        )
+        body_visible = any(
+            _is_landmark_reliable(
+                lm_array[POSE_LANDMARK_INDEX[name]],
+                min_confidence=self.min_joint_confidence,
+            )
+            for name in body_landmark_names
         )
 
+        frame_size = None if self.use_3d_angles else (rgb_frame.shape[1], rgb_frame.shape[0])
         angles = (
             compute_visible_angles(
                 lm_array,
                 min_confidence=self.min_joint_confidence,
                 use_3d=self.use_3d_angles,
+                frame_size=frame_size,
             )
             if self.compute_angles
             else {}
         )
 
-        body_visible = bool(shoulders_ok or angles)
         status = "POSE DETECTED" if body_visible else "FACE ONLY (STEP BACK)"
 
         return PoseDetectionResult(
@@ -300,9 +329,12 @@ class PoseDetector:
         )
 
     def close(self) -> None:
-        """Release underlying MediaPipe landmarker resources."""
+        """Release underlying MediaPipe landmarker resources idempotently."""
         if self._landmarker is not None:
-            self._landmarker.close()
+            try:
+                self._landmarker.close()
+            finally:
+                self._landmarker = None
 
     def __enter__(self) -> PoseDetector:
         return self

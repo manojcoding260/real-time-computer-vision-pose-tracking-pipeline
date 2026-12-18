@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -63,9 +64,10 @@ class PipelineWorker(QThread):
     def __init__(self, initial_config: PipelineConfig) -> None:
         super().__init__()
         self._initial_config = initial_config
-        self._running = True
+        self._stop_event = threading.Event()
         self._pause_event = threading.Event()
         self._pause_event.set()
+        self._ui_busy = threading.Event()
 
         # Runtime parameters owned by the worker loop; GUI thread writes only to _pending
         self._param_lock = threading.Lock()
@@ -79,11 +81,20 @@ class PipelineWorker(QThread):
     def is_paused(self) -> bool:
         return not self._pause_event.is_set()
 
+    @property
+    def is_stopped(self) -> bool:
+        return self._stop_event.is_set()
+
+    def mark_ui_done(self) -> None:
+        """Clear backpressure flag after the GUI thread finishes rendering a frame."""
+        self._ui_busy.clear()
+
     def pause(self) -> None:
         self._pause_event.clear()
         self.state_changed.emit("PAUSED")
 
     def resume(self) -> None:
+        self._ui_busy.clear()
         self._pause_event.set()
         self.state_changed.emit("RUNNING")
 
@@ -112,7 +123,7 @@ class PipelineWorker(QThread):
             self._pending_draw_roi = enabled
 
     def stop(self) -> None:
-        self._running = False
+        self._stop_event.set()
         self._pause_event.set()
 
     def _drain_updates(
@@ -152,11 +163,26 @@ class PipelineWorker(QThread):
 
     @staticmethod
     def _select_angle(angles: dict[str, float] | None, exercise: str) -> float | None:
+        """Select joint angle for the active exercise.
+
+        For bicep curls, take the minimum visible elbow angle so alternating-arm
+        curls still reach the flexed peak threshold even when the opposite arm
+        remains extended. For squats, average visible bilateral knee angles.
+        """
         if not angles:
             return None
-        keys = ("left_knee", "right_knee") if exercise == "squat" else ("left_elbow", "right_elbow")
-        vals = [angles[k] for k in keys if k in angles]
+        if exercise == "curl":
+            vals = [angles[k] for k in ("left_elbow", "right_elbow") if k in angles]
+            return min(vals) if vals else None
+        vals = [angles[k] for k in ("left_knee", "right_knee") if k in angles]
         return sum(vals) / len(vals) if vals else None
+
+    @staticmethod
+    def _exercise_thresholds(exercise: str) -> tuple[float, float]:
+        """Return (down_threshold, up_threshold) in degrees for `RepCounterState.update`."""
+        if exercise == "curl":
+            return 55.0, 155.0
+        return 95.0, 160.0
 
     def run(self) -> None:
         cfg = self._initial_config
@@ -169,13 +195,18 @@ class PipelineWorker(QThread):
         fps_tracker = FPSTracker(smoothing=0.15)
         start_time = time.perf_counter()
         last_ts = -1
+        self._ui_busy.clear()
 
         try:
             model_path = str(cfg.resolved_model_path())
             logger.info("Worker starting: source=%r model=%r", cfg.source, cfg.model)
             self.state_changed.emit("RUNNING")
             with (
-                VideoCaptureStream(source=cfg.source, reconnect=cfg.reconnect) as stream,
+                VideoCaptureStream(
+                    source=cfg.source,
+                    reconnect=cfg.reconnect,
+                    stop_event=self._stop_event,
+                ) as stream,
                 PoseDetector(
                     model_path=model_path,
                     min_detection_confidence=cfg.min_detection_confidence,
@@ -184,12 +215,12 @@ class PipelineWorker(QThread):
                 ) as detector,
             ):
                 for frame in stream.frames():
-                    if not self._running:
+                    if self._stop_event.is_set():
                         break
 
-                    while self.is_paused and self._running:
+                    while self.is_paused and not self._stop_event.is_set():
                         self._pause_event.wait(timeout=0.1)
-                    if not self._running:
+                    if self._stop_event.is_set():
                         break
 
                     exercise, target_width, roi, draw_roi, rep_counter = self._drain_updates(
@@ -212,22 +243,41 @@ class PipelineWorker(QThread):
                     if det.detected and det.raw_landmarks and rh > 0 and rw > 0:
                         annotated = prep.roi_frame.copy()
                         draw_pose_landmarks(annotated, det.raw_landmarks)
-                        output[oy : oy + rh, ox : ox + rw] = annotated
+                        dh, dw = output.shape[:2]
+                        paste_x1 = max(0, ox)
+                        paste_y1 = max(0, oy)
+                        paste_x2 = min(dw, ox + rw)
+                        paste_y2 = min(dh, oy + rh)
+                        if paste_x2 > paste_x1 and paste_y2 > paste_y1:
+                            src_x1 = paste_x1 - ox
+                            src_y1 = paste_y1 - oy
+                            src_x2 = src_x1 + (paste_x2 - paste_x1)
+                            src_y2 = src_y1 + (paste_y2 - paste_y1)
+                            output[paste_y1:paste_y2, paste_x1:paste_x2] = annotated[
+                                src_y1:src_y2, src_x1:src_x2
+                            ]
 
                     if draw_roi:
                         draw_roi_box(output, (ox, oy), (rw, rh), color=(255, 214, 10), thickness=1)
 
                     angle = self._select_angle(det.angles_deg if det.body_visible else None, exercise)
-                    rep_counter.update(angle)
-
-                    self.frame_ready.emit(
-                        output,
-                        det.status_label,
-                        fps,
-                        rep_counter.reps,
-                        rep_counter.stage,
-                        det.angles_deg if det.body_visible else None,
+                    down_thresh, up_thresh = self._exercise_thresholds(exercise)
+                    rep_counter.update(
+                        angle,
+                        down_threshold=down_thresh,
+                        up_threshold=up_thresh,
                     )
+
+                    if not self._ui_busy.is_set():
+                        self._ui_busy.set()
+                        self.frame_ready.emit(
+                            output,
+                            det.status_label,
+                            fps,
+                            rep_counter.reps,
+                            rep_counter.stage,
+                            det.angles_deg if det.body_visible else None,
+                        )
         except StreamCaptureError as exc:
             logger.warning("Stream capture failure for source %r: %s", cfg.source, exc)
             self.status_error.emit(f"Unable to open video source ({cfg.source!r}).")
@@ -286,6 +336,8 @@ class PoseStudioWindow(QMainWindow):
         # Video canvas
         self.video_label = QLabel("Initializing video pipeline...")
         self.video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.video_label.setMinimumSize(1, 1)
+        self.video_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.video_label.setStyleSheet(
             "background-color: #11141A; border-radius: 18px; border: 1px solid rgba(255,255,255,0.08);"
         )
@@ -550,10 +602,20 @@ class PoseStudioWindow(QMainWindow):
 
     def stop_pipeline(self) -> None:
         if self.worker is not None:
-            self.worker.stop()
-            self.worker.wait(2500)
-            self.worker.deleteLater()
+            worker = self.worker
             self.worker = None
+            worker.stop()
+            try:
+                worker.frame_ready.disconnect(self._on_frame_ready)
+                worker.status_error.disconnect(self._on_error)
+                worker.state_changed.disconnect(self._on_worker_state_changed)
+            except (RuntimeError, TypeError):
+                pass
+            if worker.isRunning():
+                if not worker.wait(3000):
+                    logger.warning("PipelineWorker did not stop within timeout; waiting for clean exit")
+                    worker.wait()
+            worker.deleteLater()
 
     def _on_camera_changed(self, combo_idx: int) -> None:
         cam_idx = self.camera_combo.itemData(combo_idx)
@@ -678,39 +740,46 @@ class PoseStudioWindow(QMainWindow):
         stage: str,
         angles: dict[str, float] | None,
     ) -> None:
-        rgb = np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
-        h, w, ch = rgb.shape
-        qimg = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888)
-        pixmap = QPixmap.fromImage(qimg).scaled(
-            self.video_label.size(),
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        self.video_label.setPixmap(pixmap)
-
-        self.status_pill.setText(status)
-        if status == "POSE DETECTED":
-            self.status_pill.setStyleSheet(
-                "padding: 6px 12px; border-radius: 999px; color: #30D158; background: rgba(48,209,88,0.16); font-weight: 600;"
+        sender_worker = self.sender()
+        try:
+            rgb = np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+            h, w, ch = rgb.shape
+            qimg = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
+            pixmap = QPixmap.fromImage(qimg).scaled(
+                self.video_label.size(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
             )
-        elif status.startswith("FACE ONLY"):
-            self.status_pill.setStyleSheet(
-                "padding: 6px 12px; border-radius: 999px; color: #64D2FF; background: rgba(100,210,255,0.16); font-weight: 600;"
-            )
-        else:
-            self.status_pill.setStyleSheet(
-                "padding: 6px 12px; border-radius: 999px; color: #FF9F0A; background: rgba(255,159,10,0.16); font-weight: 600;"
-            )
+            self.video_label.setPixmap(pixmap)
 
-        self.rep_value.setText(str(reps))
-        self.rep_label.setText(f"COMPLETED REPS · {stage}")
-        self.fps_label.setText(f"FPS: {fps:.1f}")
+            self.status_pill.setText(status)
+            if status == "POSE DETECTED":
+                self.status_pill.setStyleSheet(
+                    "padding: 6px 12px; border-radius: 999px; color: #30D158; background: rgba(48,209,88,0.16); font-weight: 600;"
+                )
+            elif status.startswith("FACE ONLY"):
+                self.status_pill.setStyleSheet(
+                    "padding: 6px 12px; border-radius: 999px; color: #64D2FF; background: rgba(100,210,255,0.16); font-weight: 600;"
+                )
+            else:
+                self.status_pill.setStyleSheet(
+                    "padding: 6px 12px; border-radius: 999px; color: #FF9F0A; background: rgba(255,159,10,0.16); font-weight: 600;"
+                )
 
-        if angles:
-            formatted = [f"{k.replace('_', ' ').title()}: {v:.0f}°" for k, v in angles.items()]
-            self.angles_label.setText("\n".join(formatted))
-        else:
-            self.angles_label.setText("Joints: Not visible in ROI")
+            self.rep_value.setText(str(reps))
+            self.rep_label.setText(f"COMPLETED REPS · {stage}")
+            self.fps_label.setText(f"FPS: {fps:.1f}")
+
+            if angles:
+                formatted = [f"{k.replace('_', ' ').title()}: {v:.0f}°" for k, v in angles.items()]
+                self.angles_label.setText("\n".join(formatted))
+            else:
+                self.angles_label.setText("Joints: Not visible in ROI")
+        finally:
+            if isinstance(sender_worker, PipelineWorker):
+                sender_worker.mark_ui_done()
+            elif self.worker is not None:
+                self.worker.mark_ui_done()
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
         key = event.key()

@@ -91,3 +91,26 @@ def test_resize_and_crop_roi_with_offset() -> None:
     pts = landmarks_to_pixel_coords(norm, frame_width=160, frame_height=120, offset_x=ox, offset_y=oy)
     assert pts[0, 0] == pytest.approx(160.0)
     assert pts[0, 1] == pytest.approx(120.0)
+
+
+def test_compute_visible_angles_non_square_aspect_ratio() -> None:
+    # On a 1600x400 (4:1) frame, a 90-degree angle in pixel space along a diagonal
+    # is distorted if normalized coordinates are not scaled by frame_size.
+    lm = np.zeros((33, 5), dtype=np.float64)
+    lm[:, 3:] = 0.1
+
+    shoulder = POSE_LANDMARK_INDEX["left_shoulder"]
+    elbow = POSE_LANDMARK_INDEX["left_elbow"]
+    wrist = POSE_LANDMARK_INDEX["left_wrist"]
+
+    # Pixel coords in 1600x400:
+    # shoulder=(400, 100), elbow=(500, 200), wrist=(600, 100) -> exact 90 deg V-shape
+    lm[shoulder] = [400 / 1600.0, 100 / 400.0, 0.0, 0.95, 0.95]
+    lm[elbow] = [500 / 1600.0, 200 / 400.0, 0.0, 0.95, 0.95]
+    lm[wrist] = [600 / 1600.0, 100 / 400.0, 0.0, 0.95, 0.95]
+
+    unscaled = compute_visible_angles(lm, min_confidence=0.65)
+    assert unscaled["left_elbow"] != pytest.approx(90.0, abs=1.0)
+
+    scaled = compute_visible_angles(lm, min_confidence=0.65, frame_size=(1600, 400))
+    assert scaled["left_elbow"] == pytest.approx(90.0)

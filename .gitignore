@@ -13,8 +13,10 @@ env/
 .vscode/
 .idea/
 
-# Testing & coverage artifacts
+# Testing, type-check & lint caches
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .coverage
 htmlcov/
 
@@ -26,41 +28,8 @@ htmlcov/
 *.mov
 *.mkv
 *.csv
-*.json
+*.log
 
 # OS-generated files
 .DS_Store
 Thumbs.db
-
-# Virtual environments & caches
-.venv/
-venv/
-__pycache__/
-*.py[cod]
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-pyrefly.toml
-# Model weights / large binaries (if large or re-downloadable)
-*.task
-
-# IDE / OS
-.idea/
-.vscode/
-*.log
-if (Test-Path .git) { Remove-Item -Recurse -Force .git }
-@'
-.venv/
-venv/
-__pycache__/
-*.py[cod]
-*$py.class
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-*.task
-.idea/
-.vscode/
-*.log
-'@ | Out-File -FilePath .gitignore -Encoding utf8
-

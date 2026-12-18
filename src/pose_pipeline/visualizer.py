@@ -29,8 +29,10 @@ class FPSTracker:
         now = time.perf_counter()
         if self._last_time is not None:
             dt = now - self._last_time
-            if dt > 0.0:
-                instant_fps = 1.0 / dt
+            # Ignore huge pause/reconnect stalls (> 2.0s) and clamp micro-bursts
+            if 0.0 < dt <= 2.0:
+                clamped_dt = max(dt, 1e-4)
+                instant_fps = 1.0 / clamped_dt
                 self.fps = (
                     instant_fps
                     if self.fps == 0.0
@@ -121,10 +123,15 @@ def draw_roi_box(
         return frame
 
     h, w = frame.shape[:2]
-    x1 = max(0, min(w - 1, ox))
-    y1 = max(0, min(h - 1, oy))
-    x2 = max(x1 + 1, min(w - 1, ox + rw))
-    y2 = max(y1 + 1, min(h - 1, oy + rh))
+    if ox >= w or oy >= h or ox + rw <= 0 or oy + rh <= 0:
+        return frame
+
+    x1 = max(0, ox)
+    y1 = max(0, oy)
+    x2 = min(w - 1, ox + rw)
+    y2 = min(h - 1, oy + rh)
+    if x2 <= x1 or y2 <= y1:
+        return frame
 
     cv2.rectangle(frame, (x1, y1), (x2, y2), color, thickness, cv2.LINE_AA)
 
