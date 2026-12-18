@@ -8,10 +8,10 @@ Pose Studio captures live camera feeds or local video files on a background `QTh
 
 ## Key Features
 
-- **Thread-Safe Pipeline Execution**: Immutable `PipelineConfig` snapshots with lock-synchronized runtime parameter updates (`exercise`, `target_width`, `ROI`, `draw_roi`, `reset_reps`) and clean `Pause` / `Resume` / `Stop` controls.
-- **Camera Discovery & Video File Support**: Enumerates available cameras via `PySide6.QtMultimedia.QMediaDevices` (with `Refresh`), or opens local `.mp4`, `.avi`, `.mov`, `.mkv`, and `.webm` files.
+- **Thread-Safe Pipeline Execution**: Immutable `PipelineConfig` snapshots with lock-synchronized runtime parameter updates (`exercise`, `target_width`, `ROI`, `draw_roi`, `reset_reps`), `_ui_busy` frame backpressure, and interruptible `Pause` / `Resume` / `Stop` controls.
+- **Camera Discovery & Video File Support**: Enumerates available cameras via `PySide6.QtMultimedia.QMediaDevices` (with `Refresh`), or opens local `.mp4`, `.avi`, `.mov`, `.mkv`, and `.webm` files with immediate EOF handling.
 - **Interactive ROI Editor**: Adjust normalized Left/Top/Right/Bottom bounds (`0.00–1.00`) in real time with inverted-region protection and `Reset ROI`.
-- **Visibility-Gated Exercise Analytics**: Computes joint angles (`left_elbow`, `right_elbow`, `left_knee`, `right_knee`) and hysteresis-debounced rep counts via `RepCounterState`.
+- **Visibility-Gated Exercise Analytics**: Computes aspect-ratio-corrected 2D joint angles (`left_elbow`, `right_elbow`, `left_knee`, `right_knee`) and hysteresis-debounced rep counts via `RepCounterState` (supporting alternating bicep curls and squats).
 - **Persistent Preferences**: Automatically saves and restores source, model (`lite` / `full`), exercise, width, ROI bounds, and ROI visibility via `QSettings`.
 - **Structured Rotating Logs**: Writes timestamped diagnostics to `~/.pose_studio/logs/pose_studio.log` (2 MB × 3 backups) alongside console output.
 
@@ -92,9 +92,15 @@ python src/pose_pipeline/main.py
 
 ---
 
+### Model Assets
+
+`*.task` binaries are excluded from Git via `.gitignore`. Place `pose_landmarker_lite.task` (and optionally `pose_landmarker_full.task`) in `src/pose_pipeline/resources/models/` before running.
+
+---
+
 ## Testing & Type Checking
 
 ```powershell
-pytest
+python -m pytest -v
 pyrefly check
 ```
