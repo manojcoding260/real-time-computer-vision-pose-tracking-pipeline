@@ -3,14 +3,14 @@
 import numpy as np
 import pytest
 
-from src.pose_detector import (
+from pose_pipeline.pose_detector import (
     POSE_LANDMARK_INDEX,
     RepCounterState,
     compute_angle_deg,
     compute_visible_angles,
     landmarks_to_pixel_coords,
 )
-from src.preprocess import ROI, crop_roi, resize_frame
+from pose_pipeline.preprocess import ROI, crop_roi, resize_frame
 
 
 

@@ -1,9 +1,7 @@
 """Image preprocessing helpers: resizing, color conversions, and ROI cropping."""
 
 from __future__ import annotations
-
 from dataclasses import dataclass
-
 import cv2
 import numpy as np
 
@@ -74,12 +72,12 @@ def resize_frame(
     elif target_width is not None:
         scale = target_width / float(src_w)
         new_h = max(1, round(src_h * scale))
-        new_w = max(1, round(src_w * scale))
+        new_w = target_width
         
     else:
         assert target_height is not None
         scale = target_height / float(src_h)
-        new_h = max(1, round(src_h * scale))
+        new_h = target_height
         new_w = max(1, round(src_w * scale))
 
     if new_w == src_w and new_h == src_h:
