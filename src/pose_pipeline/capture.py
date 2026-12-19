@@ -5,9 +5,11 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 import logging
+import re
 import threading
 import time
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import cv2
 import numpy as np
@@ -22,6 +24,29 @@ _NETWORK_STREAM_PREFIXES: tuple[str, ...] = (
     "udp://",
     "rtmp://",
 )
+_CREDENTIAL_FALLBACK_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.\-]*://)[^/@]+@")
+
+
+def _sanitize_source(source: int | str) -> int | str:
+    """Redact embedded `user:pass@` credentials from network stream URLs for safe logging/errors."""
+    if not isinstance(source, str):
+        return source
+    if not source.lower().startswith(_NETWORK_STREAM_PREFIXES):
+        return source
+
+    try:
+        parts = urlsplit(source)
+        if parts.username is None and parts.password is None:
+            return source
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"***@{host}"
+        if parts.port is not None:
+            netloc = f"{netloc}:{parts.port}"
+        return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    except ValueError:
+        return _CREDENTIAL_FALLBACK_RE.sub(r"\1***@", source)
 
 
 class StreamCaptureError(RuntimeError):
@@ -91,6 +116,8 @@ class VideoCaptureStream:
         height: int | None = 480,
         stop_event: threading.Event | None = None,
         loop: bool = False,
+        open_timeout_ms: int = 5000,
+        read_timeout_ms: int = 5000,
     ) -> None:
         if max_consecutive_failures < 1:
             raise ValueError("max_consecutive_failures must be at least 1.")
@@ -98,6 +125,10 @@ class VideoCaptureStream:
             raise ValueError("retry_delay_sec cannot be negative.")
         if max_reconnects < 0:
             raise ValueError("max_reconnects cannot be negative.")
+        if open_timeout_ms < 0:
+            raise ValueError("open_timeout_ms cannot be negative.")
+        if read_timeout_ms < 0:
+            raise ValueError("read_timeout_ms cannot be negative.")
 
         self.source = source
         self.max_consecutive_failures = max_consecutive_failures
@@ -108,6 +139,8 @@ class VideoCaptureStream:
         self.height = height
         self._stop_event = stop_event
         self.loop = loop
+        self.open_timeout_ms = open_timeout_ms
+        self.read_timeout_ms = read_timeout_ms
 
         self._cap: cv2.VideoCapture | None = None
         self._consecutive_failures = 0
@@ -122,10 +155,36 @@ class VideoCaptureStream:
         """Open the video source and apply capture properties."""
         self.release()
 
-        cap = cv2.VideoCapture(self.source)
+        is_network = isinstance(self.source, str) and self._is_network_stream(self.source)
+        open_prop = getattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC", None)
+        read_prop = getattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC", None)
+        used_params = False
+
+        if is_network and open_prop is not None and read_prop is not None:
+            params = [
+                open_prop,
+                self.open_timeout_ms,
+                read_prop,
+                self.read_timeout_ms,
+            ]
+            try:
+                cap = cv2.VideoCapture(self.source, cv2.CAP_ANY, params)
+                used_params = True
+            except TypeError:
+                cap = cv2.VideoCapture(self.source)
+        else:
+            cap = cv2.VideoCapture(self.source)
+
         if not cap.isOpened():
             cap.release()
-            raise StreamCaptureError(f"Unable to open video source: {self.source!r}")
+            safe_source = _sanitize_source(self.source)
+            raise StreamCaptureError(f"Unable to open video source: {safe_source!r}")
+
+        if is_network and not used_params:
+            if open_prop is not None:
+                cap.set(open_prop, float(self.open_timeout_ms))
+            if read_prop is not None:
+                cap.set(read_prop, float(self.read_timeout_ms))
 
         # Keep internal camera buffering minimal to favor fresh frames over stale ones
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
@@ -171,7 +230,9 @@ class VideoCaptureStream:
                             self._reconnect_count = 0
                             return rewound_frame
                     except cv2.error as exc:
-                        logger.warning("Failed to loop video %r: %s", self.source, exc)
+                        logger.warning(
+                            "Failed to loop video %r: %s", _sanitize_source(self.source), exc
+                        )
                 return None
 
             self._record_failure("Empty or unreadable frame received.")
@@ -215,7 +276,7 @@ class VideoCaptureStream:
                 "Capture read issue (%d/%d) for source %r: %s",
                 self._consecutive_failures,
                 self.max_consecutive_failures,
-                self.source,
+                _sanitize_source(self.source),
                 reason,
             )
         if self.retry_delay_sec > 0.0 and not self._stop_requested():
@@ -242,13 +303,15 @@ class VideoCaptureStream:
                 "Attempting stream reconnect (%d/%d) for source %r...",
                 self._reconnect_count,
                 self.max_reconnects,
-                self.source,
+                _sanitize_source(self.source),
             )
             try:
                 self.open()
                 return False
             except StreamCaptureError as exc:
-                logger.error("Reconnect failed for source %r: %s", self.source, exc)
+                logger.error(
+                    "Reconnect failed for source %r: %s", _sanitize_source(self.source), exc
+                )
 
         return True
 
