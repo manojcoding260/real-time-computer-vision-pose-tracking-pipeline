@@ -23,11 +23,17 @@ dev = [
     "pytest>=8.0.0",
 ]
 
+[tool.setuptools]
+include-package-data = false
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-pose_pipeline = ["py.typed", "resources/models/*.task"]
+pose_pipeline = ["py.typed"]
+
+[tool.setuptools.exclude-package-data]
+pose_pipeline = ["resources/models/*.task"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

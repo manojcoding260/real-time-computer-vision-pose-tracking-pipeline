@@ -16,6 +16,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       QT_QPA_PLATFORM: offscreen
+      XDG_CACHE_HOME: ${{ github.workspace }}/.ci_cache
+      LOCALAPPDATA: ${{ github.workspace }}/.ci_cache
 
     steps:
       - name: Check out repository
@@ -57,11 +59,11 @@ jobs:
       - name: Cache verified MediaPipe pose models
         uses: actions/cache@v4
         with:
-          path: src/pose_pipeline/resources/models/*.task
+          path: .ci_cache/pose_pipeline/models/*.task
           key: ${{ runner.os }}-mediapipe-models-${{ hashFiles('src/pose_pipeline/model_downloader.py') }}
 
       - name: Ensure verified MediaPipe pose models are present
-        run: python -m pose_pipeline.model_downloader --all --dest-dir src/pose_pipeline/resources/models
+        run: python -m pose_pipeline.model_downloader --all
 
       - name: Run pytest with coverage
         run: python -m pytest -v --cov=pose_pipeline --cov-report=term-missing
@@ -72,4 +74,4 @@ jobs:
       - name: Build wheel and run out-of-repo import smoke test
         run: |
           python -m build --wheel
-          python -c "import glob, os, subprocess, tempfile, venv; whl = sorted(glob.glob('dist/*.whl'))[-1]; d = tempfile.mkdtemp(); venv.create(d, with_pip=True); py = os.path.join(d, 'Scripts' if os.name == 'nt' else 'bin', 'python'); subprocess.check_call([py, '-m', 'pip', 'install', '--no-deps', whl]); subprocess.check_call([py, '-c', 'import pose_pipeline, pose_pipeline.audio, pose_pipeline.ui, pose_pipeline.model_downloader'], cwd=d)"
+          python -c "import glob, os, subprocess, tempfile, venv; whl = sorted(glob.glob('dist/*.whl'))[-1]; d = tempfile.mkdtemp(); venv.create(d, system_site_packages=True, with_pip=True); py = os.path.join(d, 'Scripts' if os.name == 'nt' else 'bin', 'python'); subprocess.check_call([py, '-m', 'pip', 'install', '--no-deps', whl]); subprocess.check_call([py, '-c', 'import os, pose_pipeline, pose_pipeline.audio, pose_pipeline.ui, pose_pipeline.model_downloader; assert os.path.realpath(pose_pipeline.__file__).startswith(os.path.realpath(os.getcwd())), pose_pipeline.__file__'], cwd=d)"
