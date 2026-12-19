@@ -133,3 +133,35 @@ def test_studio_window_shrinkable_label_and_backpressure_finally(tmp_path: Path)
     assert not worker._ui_busy.is_set()
     win.worker = None
     win.close()
+
+
+def test_studio_window_video_to_camera_switch_and_audio_controls(tmp_path: Path) -> None:
+    _get_app()
+    ini_path = str(tmp_path / "switch.ini")
+    settings = QSettings(ini_path, QSettings.Format.IniFormat)
+    win = PoseStudioWindow(settings=settings, auto_start=False)
+
+    # Switch to a video file, simulate stopped EOF state, then switch back to camera 0
+    win.switch_source("workout.mp4", start=False)
+    assert win.config.source == "workout.mp4"
+    assert "workout.mp4" in win.source_label.text()
+
+    win.switch_source(0, start=False)
+    assert win.config.source == 0
+    assert "Camera 0" in win.source_label.text()
+
+    # Audio & loop controls persist
+    win.loop_video_chk.setChecked(True)
+    win._on_toggle_voice()
+    win.theme_combo.setCurrentText("Gym")
+    win.volume_slider.setValue(45)
+    win.close()
+
+    settings2 = QSettings(ini_path, QSettings.Format.IniFormat)
+    win2 = PoseStudioWindow(settings=settings2, auto_start=False)
+    assert win2.config.loop_video is True
+    assert win2.audio.voice_enabled is False
+    assert win2.voice_btn.text() == "SFX Only"
+    assert win2.audio.theme == "Gym"
+    assert win2.volume_slider.value() == 45
+    win2.close()

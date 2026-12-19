@@ -62,6 +62,7 @@ class PipelineConfig:
     min_detection_confidence: float = 0.5
     min_tracking_confidence: float = 0.5
     reconnect: bool = True
+    loop_video: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.source, int):

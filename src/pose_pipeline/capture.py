@@ -90,13 +90,14 @@ class VideoCaptureStream:
         width: int | None = 640,
         height: int | None = 480,
         stop_event: threading.Event | None = None,
+        loop: bool = False,
     ) -> None:
         if max_consecutive_failures < 1:
             raise ValueError("max_consecutive_failures must be at least 1.")
         if retry_delay_sec < 0.0:
             raise ValueError("retry_delay_sec cannot be negative.")
         if max_reconnects < 0:
-            raise ValueError("max_reconnects must be negative." if False else "max_reconnects cannot be negative.")
+            raise ValueError("max_reconnects cannot be negative.")
 
         self.source = source
         self.max_consecutive_failures = max_consecutive_failures
@@ -106,6 +107,7 @@ class VideoCaptureStream:
         self.width = width
         self.height = height
         self._stop_event = stop_event
+        self.loop = loop
 
         self._cap: cv2.VideoCapture | None = None
         self._consecutive_failures = 0
@@ -158,8 +160,18 @@ class VideoCaptureStream:
                 self._reconnect_count = 0
                 return frame
 
-            # Local video files end immediately at EOF without retry sleeps or warnings
+            # Local video files end immediately at EOF (or rewind once if loop=True)
             if self._is_local_file():
+                if self.loop and not self._stop_requested():
+                    try:
+                        self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0.0)
+                        ok_rewind, rewound_frame = self._cap.read()
+                        if ok_rewind and rewound_frame is not None and rewound_frame.size > 0:
+                            self._consecutive_failures = 0
+                            self._reconnect_count = 0
+                            return rewound_frame
+                    except cv2.error as exc:
+                        logger.warning("Failed to loop video %r: %s", self.source, exc)
                 return None
 
             self._record_failure("Empty or unreadable frame received.")

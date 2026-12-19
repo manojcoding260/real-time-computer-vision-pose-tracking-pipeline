@@ -14,6 +14,7 @@ from PySide6.QtCore import QSettings, Qt, QThread, Signal
 from PySide6.QtGui import QFont, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -24,10 +25,12 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QPushButton,
     QSizePolicy,
+    QSlider,
     QVBoxLayout,
     QWidget,
 )
 
+from pose_pipeline.audio_assistant import SOUND_THEMES, AudioAssistant
 from pose_pipeline.capture import StreamCaptureError, VideoCaptureStream, discover_cameras
 from pose_pipeline.config import (
     DEFAULT_ROI,
@@ -61,9 +64,15 @@ class PipelineWorker(QThread):
     status_error = Signal(str)
     state_changed = Signal(str)
 
-    def __init__(self, initial_config: PipelineConfig) -> None:
+    def __init__(
+        self,
+        initial_config: PipelineConfig,
+        *,
+        audio: AudioAssistant | None = None,
+    ) -> None:
         super().__init__()
         self._initial_config = initial_config
+        self._audio = audio
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
         self._pause_event.set()
@@ -76,6 +85,7 @@ class PipelineWorker(QThread):
         self._pending_roi: ROI | None = None
         self._pending_draw_roi: bool | None = None
         self._pending_reset_reps = False
+        self._last_reps_snapshot = 0
 
     @property
     def is_paused(self) -> bool:
@@ -206,6 +216,7 @@ class PipelineWorker(QThread):
                     source=cfg.source,
                     reconnect=cfg.reconnect,
                     stop_event=self._stop_event,
+                    loop=cfg.loop_video,
                 ) as stream,
                 PoseDetector(
                     model_path=model_path,
@@ -267,6 +278,17 @@ class PipelineWorker(QThread):
                         down_threshold=down_thresh,
                         up_threshold=up_thresh,
                     )
+                    self._last_reps_snapshot = rep_counter.reps
+
+                    if self._audio is not None:
+                        self._audio.notify_status(det.status_label)
+                        self._audio.notify_rep_state(rep_counter.reps, rep_counter.stage)
+                        self._audio.notify_form_depth(
+                            angle,
+                            rep_counter.stage,
+                            down_threshold=down_thresh,
+                            up_threshold=up_thresh,
+                        )
 
                     if not self._ui_busy.is_set():
                         self._ui_busy.set()
@@ -315,11 +337,46 @@ class PoseStudioWindow(QMainWindow):
         *,
         settings: QSettings | None = None,
         auto_start: bool = True,
+        audio: AudioAssistant | None = None,
+        muted: bool | None = None,
+        voice_enabled: bool | None = None,
+        sfx_enabled: bool = True,
+        volume: float | None = None,
     ) -> None:
         super().__init__()
         self.settings = settings or QSettings("PoseStudio", "PosePipeline")
         self.config = self._load_config()
         self.worker: PipelineWorker | None = None
+        self._current_reps = 0
+
+        saved_muted = self.settings.value("muted", False) in (True, "true", "True", 1, "1")
+        saved_voice = self.settings.value("voice_enabled", True) in (True, "true", "True", 1, "1")
+        saved_theme = str(self.settings.value("sound_theme", "Minimal"))
+        if saved_theme not in SOUND_THEMES:
+            saved_theme = "Minimal"
+        try:
+            saved_volume = max(0.0, min(1.0, float(str(self.settings.value("volume", 0.8)))))
+        except ValueError:
+            saved_volume = 0.8
+
+        initial_muted = saved_muted if muted is None else muted
+        initial_voice = saved_voice if voice_enabled is None else voice_enabled
+        initial_volume = saved_volume if volume is None else max(0.0, min(1.0, volume))
+
+        self._owns_audio = audio is None
+        self.audio = audio if audio is not None else AudioAssistant(
+            muted=initial_muted,
+            voice_enabled=initial_voice,
+            sfx_enabled=sfx_enabled,
+            volume=initial_volume,
+            theme=saved_theme,
+        )
+        if muted is not None:
+            self.audio.set_muted(muted)
+        if voice_enabled is not None:
+            self.audio.set_voice_enabled(voice_enabled)
+        if volume is not None:
+            self.audio.set_volume(initial_volume)
 
         self.setWindowTitle("Pose Studio")
         self.setMinimumSize(820, 620)
@@ -387,11 +444,21 @@ class PoseStudioWindow(QMainWindow):
         self.refresh_cam_btn = QPushButton("Refresh")
         self.refresh_cam_btn.clicked.connect(self.refresh_cameras)
         source_row.addWidget(self.refresh_cam_btn)
-
-        self.open_video_btn = QPushButton("Video...")
-        self.open_video_btn.clicked.connect(self._on_open_video)
-        source_row.addWidget(self.open_video_btn)
         side.addLayout(source_row)
+
+        source_btns = QHBoxLayout()
+        self.use_camera_btn = QPushButton("Use Camera")
+        self.use_camera_btn.clicked.connect(self._on_use_camera)
+        self.open_video_btn = QPushButton("Open Video")
+        self.open_video_btn.clicked.connect(self._on_open_video)
+        source_btns.addWidget(self.use_camera_btn)
+        source_btns.addWidget(self.open_video_btn)
+        side.addLayout(source_btns)
+
+        self.loop_video_chk = QCheckBox("Loop Video")
+        self.loop_video_chk.setChecked(self.config.loop_video)
+        self.loop_video_chk.toggled.connect(self._on_loop_video_toggled)
+        side.addWidget(self.loop_video_chk)
 
         self.source_label = QLabel(self._format_source_label(self.config.source))
         self.source_label.setStyleSheet("color: #8E95A2; font-size: 11px;")
@@ -468,6 +535,32 @@ class PoseStudioWindow(QMainWindow):
         actions_row.addWidget(self.reset_btn)
         side.addLayout(actions_row)
 
+        audio_row = QHBoxLayout()
+        self.mute_btn = QPushButton("Unmute" if self.audio.muted else "Mute")
+        self.mute_btn.clicked.connect(self._on_toggle_mute)
+        self.voice_btn = QPushButton("Voice + SFX" if self.audio.voice_enabled else "SFX Only")
+        self.voice_btn.clicked.connect(self._on_toggle_voice)
+        audio_row.addWidget(self.mute_btn)
+        audio_row.addWidget(self.voice_btn)
+        side.addLayout(audio_row)
+
+        theme_vol_row = QHBoxLayout()
+        self.theme_combo = QComboBox()
+        self.theme_combo.addItems(list(SOUND_THEMES))
+        self.theme_combo.setCurrentText(self.audio.theme)
+        self.theme_combo.currentTextChanged.connect(self._on_theme_changed)
+        theme_vol_row.addWidget(self.theme_combo)
+
+        self.volume_slider = QSlider(Qt.Orientation.Horizontal)
+        self.volume_slider.setRange(0, 100)
+        self.volume_slider.setValue(round(self.audio.volume * 100))
+        self.volume_slider.valueChanged.connect(self._on_volume_changed)
+        theme_vol_row.addWidget(self.volume_slider, stretch=1)
+        self.volume_label = QLabel(f"{self.volume_slider.value()}%")
+        self.volume_label.setFixedWidth(36)
+        theme_vol_row.addWidget(self.volume_label)
+        side.addLayout(theme_vol_row)
+
         btn_style = """
             QPushButton {
                 background-color: rgba(255, 255, 255, 0.10);
@@ -480,12 +573,15 @@ class PoseStudioWindow(QMainWindow):
         """
         for btn in (
             self.refresh_cam_btn,
+            self.use_camera_btn,
             self.open_video_btn,
             self.reset_roi_btn,
             self.pause_btn,
             self.stop_btn,
             self.roi_btn,
             self.reset_btn,
+            self.mute_btn,
+            self.voice_btn,
         ):
             btn.setStyleSheet(btn_style)
 
@@ -534,6 +630,8 @@ class PoseStudioWindow(QMainWindow):
 
         raw_draw_roi = self.settings.value("draw_roi", True)
         draw_roi = raw_draw_roi in (True, "true", "True", 1, "1")
+        raw_loop = self.settings.value("loop_video", False)
+        loop_video = raw_loop in (True, "true", "True", 1, "1")
 
         try:
             roi = ROI(
@@ -552,6 +650,7 @@ class PoseStudioWindow(QMainWindow):
             exercise=exercise,
             roi=roi,
             draw_roi=draw_roi,
+            loop_video=loop_video,
         )
 
     def _save_config(self) -> None:
@@ -560,10 +659,15 @@ class PoseStudioWindow(QMainWindow):
         self.settings.setValue("exercise", self.config.exercise)
         self.settings.setValue("target_width", self.config.target_width)
         self.settings.setValue("draw_roi", self.config.draw_roi)
+        self.settings.setValue("loop_video", self.config.loop_video)
         self.settings.setValue("roi_x1", self.config.roi.x1)
         self.settings.setValue("roi_y1", self.config.roi.y1)
         self.settings.setValue("roi_x2", self.config.roi.x2)
         self.settings.setValue("roi_y2", self.config.roi.y2)
+        self.settings.setValue("muted", self.audio.muted)
+        self.settings.setValue("voice_enabled", self.audio.voice_enabled)
+        self.settings.setValue("volume", self.audio.volume)
+        self.settings.setValue("sound_theme", self.audio.theme)
 
     @staticmethod
     def _format_source_label(source: int | str) -> str:
@@ -593,7 +697,7 @@ class PoseStudioWindow(QMainWindow):
 
     def start_pipeline(self) -> None:
         self.stop_pipeline()
-        self.worker = PipelineWorker(self.config)
+        self.worker = PipelineWorker(self.config, audio=self.audio)
         self.worker.frame_ready.connect(self._on_frame_ready)
         self.worker.status_error.connect(self._on_error)
         self.worker.state_changed.connect(self._on_worker_state_changed)
@@ -617,14 +721,33 @@ class PoseStudioWindow(QMainWindow):
                     worker.wait()
             worker.deleteLater()
 
+    def switch_source(self, new_source: int | str, *, start: bool = True) -> None:
+        """Cleanly switch between a live camera index and a local video file path."""
+        self.stop_pipeline()
+        self._current_reps = 0
+        self.rep_value.setText("0")
+        self.config = self.config.with_updates(source=new_source)
+        self.source_label.setText(self._format_source_label(new_source))
+        self._save_config()
+        self.audio.notify_source_changed(new_source)
+        if start:
+            self.start_pipeline()
+
     def _on_camera_changed(self, combo_idx: int) -> None:
         cam_idx = self.camera_combo.itemData(combo_idx)
         if cam_idx is None:
             return
-        self.config = self.config.with_updates(source=int(cam_idx))
-        self.source_label.setText(self._format_source_label(self.config.source))
+        self.switch_source(int(cam_idx), start=self.worker is not None)
+
+    def _on_use_camera(self) -> None:
+        cam_data = self.camera_combo.currentData()
+        cam_idx = int(cam_data) if cam_data is not None else 0
+        self.switch_source(cam_idx)
+
+    def _on_loop_video_toggled(self, checked: bool) -> None:
+        self.config = self.config.with_updates(loop_video=checked)
         self._save_config()
-        if self.worker is not None:
+        if self.worker is not None and isinstance(self.config.source, str):
             self.start_pipeline()
 
     def _on_open_video(self) -> None:
@@ -639,10 +762,7 @@ class PoseStudioWindow(QMainWindow):
         if not Path(file_path).is_file():
             self._on_error(f"Selected file does not exist: {file_path}")
             return
-        self.config = self.config.with_updates(source=file_path)
-        self.source_label.setText(self._format_source_label(file_path))
-        self._save_config()
-        self.start_pipeline()
+        self.switch_source(file_path)
 
     def _on_model_changed(self, value: str) -> None:
         self.config = self.config.with_updates(model=value)
@@ -655,6 +775,7 @@ class PoseStudioWindow(QMainWindow):
         self._save_config()
         if self.worker is not None:
             self.worker.request_exercise(value)
+        self.audio.notify_exercise_changed(value)
 
     def _on_width_changed(self, value: str) -> None:
         width = int(value)
@@ -703,7 +824,10 @@ class PoseStudioWindow(QMainWindow):
             self.pause_btn.setText("Resume")
 
     def _on_stop_clicked(self) -> None:
+        reps = self._current_reps
         self.stop_pipeline()
+        if reps > 0:
+            self.audio.notify_session_summary(reps, self.config.exercise)
         self.pause_btn.setText("Start")
         self.status_pill.setText("STOPPED")
         self.video_label.setText("Pipeline stopped. Press Start to resume.")
@@ -716,9 +840,31 @@ class PoseStudioWindow(QMainWindow):
             self.worker.request_draw_roi(new_draw)
 
     def _on_reset_reps(self) -> None:
+        prev_reps = self._current_reps
+        self._current_reps = 0
         if self.worker is not None:
             self.worker.request_reset_reps()
         self.rep_value.setText("0")
+        self.audio.notify_reps_reset(previous_reps=prev_reps, exercise=self.config.exercise)
+
+    def _on_toggle_mute(self) -> None:
+        is_muted = self.audio.toggle_mute()
+        self.mute_btn.setText("Unmute" if is_muted else "Mute")
+        self._save_config()
+
+    def _on_toggle_voice(self) -> None:
+        voice_on = self.audio.toggle_voice()
+        self.voice_btn.setText("Voice + SFX" if voice_on else "SFX Only")
+        self._save_config()
+
+    def _on_theme_changed(self, theme: str) -> None:
+        self.audio.set_theme(theme)
+        self._save_config()
+
+    def _on_volume_changed(self, value: int) -> None:
+        self.volume_label.setText(f"{value}%")
+        self.audio.set_volume(value / 100.0)
+        self._save_config()
 
     def _on_worker_state_changed(self, state: str) -> None:
         if state == "PAUSED":
@@ -730,6 +876,7 @@ class PoseStudioWindow(QMainWindow):
             "padding: 6px 12px; border-radius: 999px; color: #FF453A; background: rgba(255,69,58,0.16); font-weight: 600;"
         )
         self.angles_label.setText(message)
+        self.audio.notify_error(message)
 
     def _on_frame_ready(
         self,
@@ -766,6 +913,7 @@ class PoseStudioWindow(QMainWindow):
                     "padding: 6px 12px; border-radius: 999px; color: #FF9F0A; background: rgba(255,159,10,0.16); font-weight: 600;"
                 )
 
+            self._current_reps = reps
             self.rep_value.setText(str(reps))
             self.rep_label.setText(f"COMPLETED REPS · {stage}")
             self.fps_label.setText(f"FPS: {fps:.1f}")
@@ -789,18 +937,37 @@ class PoseStudioWindow(QMainWindow):
             self._on_reset_reps()
         elif key == Qt.Key.Key_G:
             self._on_toggle_roi()
+        elif key == Qt.Key.Key_M:
+            self._on_toggle_mute()
+        elif key == Qt.Key.Key_V:
+            self._on_toggle_voice()
+        elif key == Qt.Key.Key_C:
+            self._on_use_camera()
         else:
             super().keyPressEvent(event)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._save_config()
         self.stop_pipeline()
+        if self._owns_audio:
+            self.audio.close()
         super().closeEvent(event)
 
 
-def main() -> int:
+def main(
+    *,
+    muted: bool | None = None,
+    voice_enabled: bool | None = None,
+    sfx_enabled: bool = True,
+    volume: float | None = None,
+) -> int:
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
-    win = PoseStudioWindow()
+    win = PoseStudioWindow(
+        muted=muted,
+        voice_enabled=voice_enabled,
+        sfx_enabled=sfx_enabled,
+        volume=volume,
+    )
     win.show()
     return app.exec()

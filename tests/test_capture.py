@@ -4,6 +4,7 @@ import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import cv2
 import numpy as np
 import pytest
 
@@ -97,3 +98,20 @@ def test_discover_cameras_with_qt_devices_and_empty() -> None:
     ]
 
     assert discover_cameras(qt_devices=[], probe_opencv=False) == []
+
+
+@patch("pose_pipeline.capture.cv2.VideoCapture")
+def test_capture_loop_video_rewinds_on_eof(mock_vc: MagicMock) -> None:
+    frame1 = np.zeros((60, 80, 3), dtype=np.uint8)
+    frame2 = np.ones((60, 80, 3), dtype=np.uint8)
+    cap = MagicMock()
+    cap.isOpened.return_value = True
+    cap.read.side_effect = [(True, frame1), (False, None), (True, frame2)]
+    mock_vc.return_value = cap
+
+    stream = VideoCaptureStream(source="workout.mp4", loop=True, retry_delay_sec=0.0)
+    with stream:
+        assert stream.read() is frame1
+        assert stream.read() is frame2
+
+    cap.set.assert_any_call(cv2.CAP_PROP_POS_FRAMES, 0.0)

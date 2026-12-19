@@ -16,6 +16,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+audio = [
+    "pyttsx3>=2.90",
+]
 dev = [
     "pytest>=8.0.0",
 ]
