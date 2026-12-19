@@ -18,8 +18,8 @@ def init_thread_com() -> Any | None:
     """
     if sys.platform != "win32":
         return None
-    windll = getattr(ctypes, "windll", None)
-    ole32 = getattr(windll, "ole32", None) if windll is not None else None
+    windll: Any = getattr(ctypes, "windll", None)
+    ole32: Any = getattr(windll, "ole32", None) if windll is not None else None
     if ole32 is None:
         return None
     try:
