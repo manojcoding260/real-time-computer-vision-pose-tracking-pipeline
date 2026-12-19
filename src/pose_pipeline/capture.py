@@ -116,8 +116,8 @@ class VideoCaptureStream:
         height: int | None = 480,
         stop_event: threading.Event | None = None,
         loop: bool = False,
-        open_timeout_ms: int = 5000,
-        read_timeout_ms: int = 5000,
+        open_timeout_ms: int = 2500,
+        read_timeout_ms: int = 2500,
     ) -> None:
         if max_consecutive_failures < 1:
             raise ValueError("max_consecutive_failures must be at least 1.")

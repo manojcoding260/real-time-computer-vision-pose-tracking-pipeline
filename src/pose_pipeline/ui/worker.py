@@ -208,6 +208,43 @@ class PipelineWorker(QThread):
         spec = EXERCISE_SPECS.get(exercise, EXERCISE_SPECS["squat"])
         return spec.down_threshold, spec.up_threshold
 
+    @classmethod
+    def _update_exercise_counters(
+        cls,
+        exercise: str,
+        angles: dict[str, float] | None,
+        primary_counter: RepCounterState,
+        secondary_counter: RepCounterState,
+    ) -> tuple[int, str, float | None]:
+        """Advance exercise rep counters and return `(total_reps, stage, coaching_angle)`.
+
+        Unilateral exercises (`curl`) update independent left and right
+        `RepCounterState` instances so single-arm occlusion or holding one arm
+        flexed never causes phantom or missed reps.
+        """
+        down_thresh, up_thresh = cls._exercise_thresholds(exercise)
+        if exercise == "curl":
+            left_angle = angles.get("left_elbow") if angles else None
+            right_angle = angles.get("right_elbow") if angles else None
+            primary_counter.update(
+                left_angle, down_threshold=down_thresh, up_threshold=up_thresh
+            )
+            secondary_counter.update(
+                right_angle, down_threshold=down_thresh, up_threshold=up_thresh
+            )
+            total_reps = primary_counter.reps + secondary_counter.reps
+            stage = (
+                "DOWN"
+                if "DOWN" in (primary_counter.stage, secondary_counter.stage)
+                else "UP"
+            )
+            coaching_angle = cls._select_angle(angles, exercise)
+            return total_reps, stage, coaching_angle
+
+        angle = cls._select_angle(angles, exercise)
+        primary_counter.update(angle, down_threshold=down_thresh, up_threshold=up_thresh)
+        return primary_counter.reps, primary_counter.stage, angle
+
     def run(self) -> None:
         cfg = self._initial_config
         exercise = cfg.exercise
@@ -215,6 +252,7 @@ class PipelineWorker(QThread):
         roi = cfg.roi
         draw_roi = cfg.draw_roi
         rep_counter = RepCounterState(exercise=exercise)
+        secondary_counter = RepCounterState(exercise=exercise)
 
         fps_tracker = FPSTracker(smoothing=0.15)
         start_time = time.perf_counter()
@@ -222,7 +260,7 @@ class PipelineWorker(QThread):
         self._ui_busy.clear()
 
         try:
-            model_path = str(cfg.resolved_model_path())
+            model_path = str(cfg.resolved_model_path(auto_download=True))
             safe_source = _sanitize_source(cfg.source)
             logger.info("Worker starting: source=%r model=%r", safe_source, cfg.model)
             self.state_changed.emit("RUNNING")
@@ -249,9 +287,14 @@ class PipelineWorker(QThread):
                     if self._stop_event.is_set():
                         break
 
+                    prev_exercise = exercise
+                    with self._param_lock:
+                        reset_secondary = self._pending_reset_reps
                     exercise, target_width, roi, draw_roi, rep_counter = self._drain_updates(
                         exercise, target_width, roi, draw_roi, rep_counter
                     )
+                    if exercise != prev_exercise or reset_secondary:
+                        secondary_counter = RepCounterState(exercise=exercise)
 
                     prep = preprocess_frame(frame, target_width=target_width, roi=roi)
                     elapsed_ms = int((time.perf_counter() - start_time) * 1000)
@@ -274,21 +317,19 @@ class PipelineWorker(QThread):
                     if draw_roi:
                         draw_roi_box(output, (ox, oy), (rw, rh), color=(255, 214, 10), thickness=1)
 
-                    angle = self._select_angle(det.angles_deg if det.body_visible else None, exercise)
-                    down_thresh, up_thresh = self._exercise_thresholds(exercise)
-                    rep_counter.update(
-                        angle,
-                        down_threshold=down_thresh,
-                        up_threshold=up_thresh,
+                    visible_angles = det.angles_deg if det.body_visible else None
+                    total_reps, stage, coaching_angle = self._update_exercise_counters(
+                        exercise, visible_angles, rep_counter, secondary_counter
                     )
-                    self._last_reps_snapshot = rep_counter.reps
+                    down_thresh, up_thresh = self._exercise_thresholds(exercise)
+                    self._last_reps_snapshot = total_reps
 
                     if self._audio is not None:
                         self._audio.notify_status(det.status_label)
-                        self._audio.notify_rep_state(rep_counter.reps, rep_counter.stage)
+                        self._audio.notify_rep_state(total_reps, stage)
                         self._audio.notify_form_depth(
-                            angle,
-                            rep_counter.stage,
+                            coaching_angle,
+                            stage,
                             down_threshold=down_thresh,
                             up_threshold=up_thresh,
                         )
@@ -299,17 +340,19 @@ class PipelineWorker(QThread):
                             output,
                             det.status_label,
                             fps,
-                            rep_counter.reps,
-                            rep_counter.stage,
-                            det.angles_deg if det.body_visible else None,
+                            total_reps,
+                            stage,
+                            visible_angles,
                         )
         except StreamCaptureError as exc:
             safe_source = _sanitize_source(cfg.source)
             logger.warning("Stream capture failure for source %r: %s", safe_source, exc)
             self.status_error.emit(f"Unable to open video source ({safe_source!r}).")
-        except FileNotFoundError as exc:
-            logger.error("Missing model or resource: %s", exc)
-            self.status_error.emit("Pose model file is missing.")
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            logger.error("Model unavailable or failed to download: %s", exc)
+            self.status_error.emit(
+                "Pose model missing or offline. Run: python -m pose_pipeline.model_downloader --all"
+            )
         except Exception:  # noqa: BLE001
             logger.exception("Unexpected PipelineWorker failure")
             self.status_error.emit("Unexpected pipeline error. Check logs for details.")

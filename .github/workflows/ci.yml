@@ -8,7 +8,12 @@ on:
 
 jobs:
   test-and-typecheck:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    runs-on: ${{ matrix.os }}
     env:
       QT_QPA_PLATFORM: offscreen
 
@@ -23,6 +28,7 @@ jobs:
           cache: pip
 
       - name: Install Linux Qt and OpenCV runtime libraries
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -43,22 +49,27 @@ jobs:
             libxcb-xfixes0 \
             libxcb-xinerama0
 
-      - name: Install package, test, and type-check dependencies
+      - name: Install package, test, coverage, build, and type-check tools
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]" pyrefly
+          python -m pip install -e ".[dev]" pytest-cov build pyrefly
 
       - name: Cache verified MediaPipe pose models
         uses: actions/cache@v4
         with:
           path: src/pose_pipeline/resources/models/*.task
-          key: mediapipe-models-${{ hashFiles('src/pose_pipeline/model_downloader.py') }}
+          key: ${{ runner.os }}-mediapipe-models-${{ hashFiles('src/pose_pipeline/model_downloader.py') }}
 
       - name: Ensure verified MediaPipe pose models are present
-        run: python -m pose_pipeline.model_downloader --all
+        run: python -m pose_pipeline.model_downloader --all --dest-dir src/pose_pipeline/resources/models
 
-      - name: Run pytest
-        run: python -m pytest -v
+      - name: Run pytest with coverage
+        run: python -m pytest -v --cov=pose_pipeline --cov-report=term-missing
 
       - name: Run Pyrefly type check
         run: pyrefly check
+
+      - name: Build wheel and run out-of-repo import smoke test
+        run: |
+          python -m build --wheel
+          python -c "import glob, os, subprocess, tempfile, venv; whl = sorted(glob.glob('dist/*.whl'))[-1]; d = tempfile.mkdtemp(); venv.create(d, with_pip=True); py = os.path.join(d, 'Scripts' if os.name == 'nt' else 'bin', 'python'); subprocess.check_call([py, '-m', 'pip', 'install', '--no-deps', whl]); subprocess.check_call([py, '-c', 'import pose_pipeline, pose_pipeline.audio, pose_pipeline.ui, pose_pipeline.model_downloader'], cwd=d)"

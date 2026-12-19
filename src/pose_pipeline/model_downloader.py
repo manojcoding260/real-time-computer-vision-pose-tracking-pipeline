@@ -11,7 +11,7 @@ from pathlib import Path
 import sys
 from urllib.request import urlopen
 
-from pose_pipeline.config import MODELS_DIR, MODEL_PRESETS
+from pose_pipeline.config import MODEL_PRESETS, user_models_dir
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +76,7 @@ def ensure_model(
         raise ValueError(f"Unknown model variant {variant!r}; expected one of {tuple(MODEL_SPECS)}")
 
     spec = MODEL_SPECS[key]
-    target_dir = dest_dir if dest_dir is not None else MODELS_DIR
+    target_dir = dest_dir if dest_dir is not None else user_models_dir()
     target_dir.mkdir(parents=True, exist_ok=True)
     dest_path = target_dir / spec.filename
 

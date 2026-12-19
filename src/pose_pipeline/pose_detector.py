@@ -191,20 +191,26 @@ def compute_visible_angles(
     min_confidence: float = 0.65,
     use_3d: bool = False,
     frame_size: tuple[int, int] | None = None,
+    world_landmarks: np.ndarray | None = None,
 ) -> dict[str, float]:
     """Compute joint angles only when all three joints in a triplet are reliable.
 
-    For 2D angles (`use_3d=False`), pass `frame_size=(width, height)` to scale
-    normalized `(x, y)` coordinates into pixel space so non-square frames or ROIs
-    do not distort joint angles.
+    When `world_landmarks` (`(N, >=3)` in metric 3D space) is provided, 3D angles
+    are computed from it to eliminate oblique-camera perspective foreshortening,
+    while visibility/presence and in-frame gating still use `landmarks_norm`.
+    Otherwise, when `use_3d=False` and `frame_size=(width, height)` is provided,
+    normalized 2D `(x, y)` coordinates are scaled into pixel space.
     """
-    cols = [0, 1, 2] if use_3d else [0, 1]
-    coords = landmarks_norm[:, cols].astype(np.float64, copy=True)
-    if not use_3d and frame_size is not None:
-        frame_w, frame_h = frame_size
-        if frame_w > 0 and frame_h > 0:
-            coords[:, 0] *= float(frame_w)
-            coords[:, 1] *= float(frame_h)
+    if world_landmarks is not None and world_landmarks.shape[0] >= landmarks_norm.shape[0]:
+        coords = world_landmarks[:, :3].astype(np.float64, copy=False)
+    else:
+        cols = [0, 1, 2] if use_3d else [0, 1]
+        coords = landmarks_norm[:, cols].astype(np.float64, copy=True)
+        if not use_3d and frame_size is not None:
+            frame_w, frame_h = frame_size
+            if frame_w > 0 and frame_h > 0:
+                coords[:, 0] *= float(frame_w)
+                coords[:, 1] *= float(frame_h)
 
     angles: dict[str, float] = {}
 
@@ -305,6 +311,12 @@ class PoseDetector:
             for name in body_landmark_names
         )
 
+        raw_world = getattr(detection, "pose_world_landmarks", None)
+        world_array = (
+            landmarks_to_array(raw_world[0])
+            if raw_world
+            else None
+        )
         frame_size = None if self.use_3d_angles else (rgb_frame.shape[1], rgb_frame.shape[0])
         angles = (
             compute_visible_angles(
@@ -312,6 +324,7 @@ class PoseDetector:
                 min_confidence=self.min_joint_confidence,
                 use_3d=self.use_3d_angles,
                 frame_size=frame_size,
+                world_landmarks=world_array,
             )
             if self.compute_angles
             else {}

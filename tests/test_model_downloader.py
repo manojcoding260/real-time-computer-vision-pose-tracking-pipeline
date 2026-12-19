@@ -98,3 +98,20 @@ def test_model_downloader_cli_error_returns_nonzero(tmp_path: Path) -> None:
     mock_err = MagicMock(side_effect=ValueError("checksum failed"))
     with patch("pose_pipeline.model_downloader.ensure_model", mock_err):
         assert main(["--variant", "lite", "--dest-dir", str(tmp_path)]) == 1
+
+
+def test_user_models_dir_and_config_auto_download(tmp_path: Path) -> None:
+    from pose_pipeline.config import PipelineConfig, user_models_dir
+
+    with patch.dict("os.environ", {"LOCALAPPDATA": str(tmp_path), "XDG_CACHE_HOME": str(tmp_path)}):
+        cache_dir = user_models_dir()
+        assert cache_dir == tmp_path / "pose_pipeline" / "models"
+
+        cfg = PipelineConfig(model="lite")
+        with (
+            patch("pose_pipeline.config.resolve_model_path", side_effect=FileNotFoundError("missing")),
+            patch("pose_pipeline.model_downloader.ensure_model", return_value=cache_dir / "pose_landmarker_lite.task") as mock_ensure,
+        ):
+            resolved = cfg.resolved_model_path(auto_download=True)
+            assert resolved == cache_dir / "pose_landmarker_lite.task"
+            mock_ensure.assert_called_once_with("lite")
